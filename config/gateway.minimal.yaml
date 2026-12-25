@@ -1,0 +1,42 @@
+# Minimal profile: in-process guards only (no vLLM guard servers needed).
+# Untrusted documents are dropped because no quarantined parser is configured.
+auth:
+  disabled: ${SELFDEFENSE_AUTH_DISABLED:-false}
+
+audit:
+  path: data/audit.jsonl
+
+hitl:
+  db_path: data/hitl.sqlite
+
+endpoints:
+  general:
+    base_url: ${GENERAL_LLM_URL:-http://127.0.0.1:8201/v1}
+    model: ${GENERAL_LLM_MODEL:-fdtn-ai/Foundation-Sec-8B-Reasoning}
+    api_key_env: GENERAL_LLM_API_KEY
+
+guards:
+  heuristics: {type: heuristics, threshold: 0.8, weight: 0.5, veto: true}
+  prompt_guard:
+    type: hf_classifier
+    model: meta-llama/Llama-Prompt-Guard-2-86M
+    malicious_labels: [LABEL_1]
+    threshold: 0.9
+  deberta:
+    type: hf_classifier
+    model: protectai/deberta-v3-base-prompt-injection-v2
+    malicious_labels: [INJECTION]
+    threshold: 0.95
+    weight: 0.5
+    veto: false
+
+gates:
+  ingress:   {mode: weighted, guards: [heuristics, prompt_guard, deberta], min_agreeing: 2, block_threshold: 0.6}
+  documents: {mode: strict_veto, guards: [heuristics, prompt_guard, deberta]}
+  rescan:    {mode: strict_veto, guards: [heuristics, prompt_guard]}
+
+router:
+  default_backend: general
+
+backends:
+  general: general

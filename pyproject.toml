@@ -1,0 +1,57 @@
+[project]
+name = "llms-self-defense"
+version = "0.1.0"
+description = "Self-defense gateway for LLM apps: parallel guard models with early-exit veto, dual-LLM quarantine, security-specialist routing, output verification and human-in-the-loop approval."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+    "jsonschema>=4.22",
+]
+
+[project.optional-dependencies]
+# In-process classifiers (Prompt Guard 2, DeBERTa prompt-injection). CPU is enough.
+classifiers = [
+    "torch>=2.4",
+    "transformers>=4.51",
+    "sentencepiece",
+    "tiktoken",
+    "protobuf",
+    "pillow",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+selfdefense-gateway = "selfdefense.server:main"
+selfdefense-redteam = "selfdefense.redteam:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/selfdefense"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+# The classifier guards run on CPU; the CPU wheels avoid pulling multi-GB CUDA libraries.
+# For ShieldGemma 2 on GPU, drop this source so torch resolves from PyPI (CUDA build).
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

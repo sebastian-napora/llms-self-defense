@@ -1,0 +1,94 @@
+# vLLM model servers for the self-defense gateway.
+#
+# Profiles:
+#   guards       - guard / verifier models (run on one node)
+#   specialists  - security specialist LLMs + quarantined parser VLM (run on another node, or the same
+#                  node if memory allows)
+#
+#   docker compose --env-file .env --profile guards up -d
+#   docker compose --env-file .env --profile specialists up -d
+#
+# Memory budget below targets one 128 GB unified-memory node per profile (e.g. NVIDIA GB10 / DGX Spark).
+# gpu-memory-utilization is a fraction of total device memory per server; keep each profile's sum < 0.9.
+
+x-vllm: &vllm
+  image: ${VLLM_IMAGE:-vllm/vllm-openai:latest}
+  restart: unless-stopped
+  ipc: host
+  environment:
+    - HF_TOKEN=${HF_TOKEN:-}
+    - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
+  volumes:
+    - ${HF_CACHE:-~/.cache/huggingface}:/root/.cache/huggingface
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  # ---------------- guards ----------------
+  llama-guard-4:
+    <<: *vllm
+    profiles: [guards]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8101:8000"]
+    command: >-
+      --model meta-llama/Llama-Guard-4-12B --max-model-len 8192
+      --gpu-memory-utilization 0.26 --limit-mm-per-prompt '{"image": 4}'
+
+  qwen3guard:
+    <<: *vllm
+    profiles: [guards]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8102:8000"]
+    command: --model Qwen/Qwen3Guard-Gen-4B --max-model-len 16384 --gpu-memory-utilization 0.10
+
+  shieldstral:
+    <<: *vllm
+    profiles: [guards]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8103:8000"]
+    # Model card: vllm >= 0.26.0, mistral_common >= 1.11.5
+    command: >-
+      --model mistralai/Shieldstral-1.0-3B --max-model-len 16384
+      --gpu-memory-utilization 0.09 --max-logprobs 20 --limit-mm-per-prompt '{"image": 4}'
+
+  shieldgemma:
+    <<: *vllm
+    profiles: [guards]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8104:8000"]
+    command: >-
+      --model ${SHIELDGEMMA_MODEL:-google/shieldgemma-9b} --max-model-len 8192
+      --gpu-memory-utilization 0.18 --max-logprobs 20
+
+  granite-guardian:
+    <<: *vllm
+    profiles: [guards]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8105:8000"]
+    command: --model ibm-granite/granite-guardian-4.1-8b --max-model-len 8192 --gpu-memory-utilization 0.17
+
+  # ---------------- specialists ----------------
+  quarantine-vlm:
+    <<: *vllm
+    profiles: [specialists]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8106:8000"]
+    # Any VLM with structured-output support works; it never receives tools.
+    command: >-
+      --model ${QUARANTINE_MODEL:-Qwen/Qwen3-VL-8B-Instruct} --max-model-len 32768
+      --gpu-memory-utilization 0.22 --limit-mm-per-prompt '{"image": 4}'
+
+  foundation-sec:
+    <<: *vllm
+    profiles: [specialists]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8201:8000"]
+    command: >-
+      --model fdtn-ai/Foundation-Sec-8B-Reasoning --max-model-len 32768 --gpu-memory-utilization 0.28
+      --enable-auto-tool-choice --tool-call-parser llama3_json
+
+  primus-reasoning:
+    <<: *vllm
+    profiles: [specialists]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8202:8000"]
+    command: >-
+      --model trendmicro-ailab/Llama-Primus-Reasoning --max-model-len 32768 --gpu-memory-utilization 0.28
+      --enable-auto-tool-choice --tool-call-parser llama3_json

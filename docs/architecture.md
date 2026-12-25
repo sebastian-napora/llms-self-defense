@@ -1,0 +1,116 @@
+# Architecture
+
+The gateway sits between applications (chat UIs, SOC tooling, agents) and the models. It does
+not fine-tune anything: it layers small, independently patchable guard models around unmodified
+LLMs and keeps untrusted content away from any model that can take actions.
+
+```mermaid
+flowchart TB
+  subgraph P1["1. Parallel ingress verification (early exit)"]
+    IN[User message] --> H[Heuristics<br/>unicode tags, base64, exfil links]
+    IN --> PG[Llama Prompt Guard 2 86M]
+    IN --> DEB[DeBERTa-v3 prompt injection]
+    IN --> Q3G[Qwen3Guard-Gen 4B]
+    IN --> LG4[Llama Guard 4 12B]
+    IN --> SH[Shieldstral 1.0 3B]
+    IN --> GJ[Granite Guardian: jailbreak]
+    H & PG & DEB & Q3G & LG4 & SH & GJ --> VETO{Gate<br/>strict veto / weighted}
+    VETO -- threat --> STOP[BLOCK]
+  end
+
+  subgraph P2["2. Dual-LLM boundary"]
+    DOC[Documents, logs, screenshots] --> DG{Document gate<br/>strict veto}
+    DG -- flagged --> DROP[drop content]
+    DG -- clean --> QP[Quarantined parser VLM<br/>no tools, JSON schema only]
+    QP --> VAL[Pydantic validation<br/>IOC regexes, length caps]
+    VAL --> RS{Re-scan free text}
+    RS -- flagged --> DROP
+  end
+
+  subgraph P3["3. Routing + privileged model"]
+    VETO -- clean --> RT{Rule-based router}
+    RS -- validated artifact --> RT
+    RT --> FS[Foundation-Sec-8B-Reasoning<br/>SOC triage, CVE/CWE]
+    RT --> PR[Llama-Primus-Reasoning<br/>deep analysis]
+    RT --> GEN[General / long-context LLM]
+  end
+
+  subgraph P4["4. Output verification + HITL"]
+    FS & PR & GEN --> OV[Granite Guardian harm / groundedness<br/>Shieldstral response check]
+    OV -- unsafe --> STOP
+    FS & PR & GEN -. tool calls .-> AL[Deterministic allowlist<br/>JSON schema + deny lists]
+    AL --> FC[Granite Guardian: function-call]
+    FC --> Q[(Approval queue)]
+    Q -- named analyst approves --> EX[SOAR webhook / dry-run]
+  end
+```
+
+## Design decisions
+
+**Parallel guards, early exit.** Every applicable guard starts at once (`asyncio.wait` with
+`FIRST_COMPLETED`). Latency is bounded by the slowest guard, not the sum. As soon as the outcome is
+decided, still-running guards are cancelled.
+
+**Two gate modes.**
+- `strict_veto`: any flag blocks. Used for untrusted documents and the re-scan step.
+- `weighted`: blocks when `min_agreeing` guards agree, when a `veto` guard flags, or when the
+  weighted mean score crosses `block_threshold`. Used for direct user input, where many independent
+  guards would otherwise compound false positives. High-precision guards (Llama Guard 4,
+  Qwen3Guard Unsafe, heuristics ≥ 0.8) are marked `veto`.
+
+**Fail closed.** A guard that errors or times out counts as a flag (`fail_closed: true`), so an
+attacker cannot bypass a guard by crashing or overloading it.
+
+**Dual-LLM privilege separation.** Raw untrusted content is only ever read by the quarantined
+parser. That model has no tools, and its output is constrained to a JSON schema (vLLM structured
+outputs) and validated again in Python: IOC regexes, MITRE technique IDs, enums, length caps. The
+privileged model sees the user message plus validated artifacts, never the raw document. Free-text
+fields such as `summary` are re-scanned, because they are still a channel an injection could ride
+through. With no quarantine model configured, documents are dropped rather than forwarded raw.
+
+**Rule-based routing.** The router is keyword/feature based, so attacker-controlled text cannot
+talk the system into using a different backend.
+
+**Speculative execution, read-only only.** For plain chat with no documents and no actions, the
+backend call starts alongside the ingress guards. Its output is discarded if the gate blocks.
+Speculation is never used when tools are offered.
+
+**Actions.** Models can only *propose* tool calls. Each one goes through:
+1. A deterministic allowlist with a JSON schema and deny lists. Unknown tools are always rejected.
+2. Granite Guardian's function-call hallucination check.
+3. The approval queue, which needs a named analyst. It uses a separate approver API key from the
+   client key.
+
+Approved actions go to a SOAR webhook, or are only logged in dry-run mode. An unsafe text answer
+voids every action proposed alongside it.
+
+**Audit.** Every decision is appended to a JSONL audit log. By default the log stores payload
+SHA-256 hashes and lengths, not the content.
+
+**Images.** Only inline `data:image/...` URLs are accepted. Remote URLs would let callers make the
+gateway, or vLLM behind it, fetch arbitrary addresses (SSRF).
+
+## Guard roles
+
+| Guard | Where | What it catches |
+|---|---|---|
+| Heuristics | in-process | Unicode tag smuggling, zero-width obfuscation, base64-wrapped instructions, markdown exfiltration links, chat-template tokens, classic override phrases |
+| Llama Prompt Guard 2 86M / 22M | in-process (CPU) | Multilingual prompt injection & jailbreaks |
+| ProtectAI DeBERTa-v3 | in-process (CPU) | English prompt injection (archived project; high threshold, low weight) |
+| Llama Guard 4 12B | vLLM | Content safety S1–S14, text + images |
+| Qwen3Guard-Gen 4B | vLLM | Multilingual safety incl. a Jailbreak category; Controversial tier |
+| Shieldstral 1.0 3B | vLLM | Policy-adaptive yes/no: custom queries (prompt injection, exfiltration), text + images |
+| ShieldGemma 9B / 27B | vLLM | Text policies (dangerous, harassment, hate, sexual) |
+| ShieldGemma 2 4B | in-process | Image-only policies (dangerous, sexual, violence) |
+| Granite Guardian 4.1 8B | vLLM | Harm, jailbreak, RAG groundedness, function-call hallucination |
+
+Not wired up: **Qwen3Guard-Stream**. It needs `trust_remote_code` token-by-token moderation and has
+no vLLM chat support yet. It is a candidate for a future streaming-output guard.
+
+## Out of scope here
+
+The guide this design follows also covers fine-tuning DeepSeek-V4.1-Flash (552B MoE), GRPO
+red-vs-blue RL, and continual retraining from honeypots. Those need multi-node H100/GB200 clusters
+and a curated data pipeline. They don't fit 2× GB10 and are deliberately not part of this gateway.
+Attacker data should reach the system through the threat-intel RAG / rule updates (minutes), with
+weight updates staged offline after a human poisoning audit.
