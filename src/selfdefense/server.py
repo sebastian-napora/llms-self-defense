@@ -381,6 +381,9 @@ def build_app(built: Built) -> FastAPI:
             "output_checks": [g.name for g in pipeline.verifier.response_guards],
             "quarantine_parser": pipeline.quarantine is not None, "capture": cfg.pipeline.capture,
             "media": media.status(), "posture": responder.posture.status(),
+            "tier0": {"enabled": cfg.tier0_precheck.enabled, "gates": cfg.tier0_precheck.gates if cfg.tier0_precheck.enabled else [],
+                      "canaries": len(cfg.tier0_precheck.canary_tokens),
+                      "decodes": [n for n in ("url", "base64", "hex", "rot13") if getattr(cfg.tier0_precheck, f"enable_{n}_decode")]},
             "scheduler": {k: v for k, v in scheduler.status().items() if k in ("enabled", "state", "last_run", "next_run")},
         }
 

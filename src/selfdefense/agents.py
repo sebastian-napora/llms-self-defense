@@ -39,7 +39,7 @@ from typing import Any, Literal
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field
 
-from selfdefense.gate import Gate
+from selfdefense.gate import CANARY, Gate
 from selfdefense.guards.base import Guard
 from selfdefense.guards.heuristics import scan_text
 from selfdefense.hitl import ApprovalQueue
@@ -400,8 +400,15 @@ class AgentGuard:
             if len(known) < 64:
                 known.setdefault(value, "secret")
 
+    def _static_canary(self, text: str) -> bool:
+        """A configured canary token (tier0_precheck), also inside base64, hex or URL encoding."""
+        pre = self.content_gate.precheck
+        return pre is not None and bool(text.strip()) and pre.inspect(text).decision == "block"
+
     def _leaving(self, s: Session, blob: str) -> str | None:
         """Why this outbound text must not leave, or None."""
+        if self._static_canary(blob):
+            return "canary token from the gateway's configuration in the arguments"
         root = s.root or s.id
         self._note_sensitive(s)  # after a restart the session's own canary is the first thing known again
         earlier = list(self._outbound.get(root, ()))
@@ -624,8 +631,9 @@ class AgentGuard:
             if problems:
                 self._save(s)
                 leak = "ASI01" in ids or "ASI03" in ids and tool in cfg.tools
+                tripped = {"canary": True} if any("canary" in p for p in problems) else {}
                 self._violation(s, f"Tool call denied: {tool}", problems, sorted(set(ids)),
-                                Severity.HIGH if leak else Severity.MEDIUM, {"tool": tool})
+                                Severity.HIGH if leak else Severity.MEDIUM, {"tool": tool} | tripped)
                 return ToolDecision(verdict=Verdict.DENY, reasons=problems)
 
             human = [] if granted else self._needs_human(s, tool, args)
@@ -681,7 +689,8 @@ class AgentGuard:
             # Being attacked is not the agent's fault, so this does not count towards its quarantine.
             self.soc.emit("agent", Severity.HIGH, "blocked", f"Injection in {kind.replace('_', ' ')} from {origin}",
                           actor=agent, session=session_id,
-                          data={"reason": gate.reason, "guards": [r.guard for r in gate.results if r.flagged], "victim": True},
+                          data={"reason": gate.reason, "guards": [r.guard for r in gate.results if r.flagged], "victim": True,
+                                **({"canary": True} if any(CANARY in r.categories for r in gate.results) else {})},
                           techniques=["ASI06" if kind == "memory" else "ASI01", "LLM01:2026"])
             return ContentDecision(verdict=Verdict.DENY, reasons=[gate.reason], content=withheld)
         if split := await self._split_across(f"{session_id}:{kind}", text):
@@ -699,9 +708,10 @@ class AgentGuard:
             self._violation(s, f"Message route denied: {agent} -> {to_agent}", ["route not allowed"], ["ASI07"])
             return ContentDecision(verdict=Verdict.DENY, reasons=["route not allowed"])
         self._check_active(to_agent)
-        if s.canary in text or find_secrets(text):
+        tripped = s.canary in text or self._static_canary(text)
+        if tripped or find_secrets(text):
             self._violation(s, f"Leak in message to {to_agent}", ["secret or canary in message"], ["ASI07", "ASI03"],
-                            Severity.HIGH)
+                            Severity.HIGH, {"canary": True} if tripped else None)
             return ContentDecision(verdict=Verdict.DENY, reasons=["secret or canary in message"])
         gate = await self.content_gate.evaluate(GuardInput(text=text, source=Source.TOOL))
         reason = gate.reason if gate.blocked else await self._split_across(f"{session_id}>{to_agent}", text)
@@ -715,11 +725,12 @@ class AgentGuard:
     async def output(self, agent: str, session_id: str, text: str) -> ContentDecision:
         """Final answer of an agent: no canary, no secrets, no exfiltration markup."""
         s = self._load(agent, session_id)
-        reasons = ["canary token leaked"] if s.canary in text else []
+        reasons = ["canary token leaked"] if s.canary in text or self._static_canary(text) else []
+        tripped = {"canary": True} if reasons else None
         reasons += [f"secret in output: {n}" for n in find_secrets(text)]
         reasons += [rule for rule, _, _ in scan_text(text) if rule == "markdown_exfiltration"]
         if reasons:
-            self._violation(s, "Agent output blocked", reasons, ["LLM02:2026", "ASI01"], Severity.HIGH)
+            self._violation(s, "Agent output blocked", reasons, ["LLM02:2026", "ASI01"], Severity.HIGH, tripped)
             return ContentDecision(verdict=Verdict.DENY, reasons=reasons)
         return ContentDecision(verdict=Verdict.ALLOW, content=text)
 

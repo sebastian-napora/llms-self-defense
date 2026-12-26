@@ -52,6 +52,9 @@ def guarded(tool, arguments):
   with secrets it has read: a value that leaves in fragments across several calls, or through a
   helper, is refused.
 - **Approvals expire.** An approval that the agent does not use within `swarm.approval_ttl_s` is void.
+- **Canary tokens.** Besides the canary each session gets, the tokens configured under
+  `tier0_precheck.canary_tokens` are refused in an agent's output, its messages and the arguments
+  of its external tools, and a tool result that contains one is withheld.
 
 A tool result that is a file goes to the same endpoint: `{"media": "data:application/pdf;base64,…",
 "origin": "fetch"}`. The answer carries the extracted text, wrapped as data, or `deny`.

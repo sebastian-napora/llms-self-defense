@@ -386,6 +386,28 @@ response:
     - {rule: technique-probing,  action: tighten_gates, minutes: 30}
     - {rule: defence-regression, action: tighten_gates, minutes: 240}
     - {rule: swarm-outbreak,     action: killswitch}
+    - {rule: canary-tripwire,    action: contain_actor, minutes: 60}
+
+# Pre-check without a model, run by the listed gates before their guards:
+#   - A text that contains a canary token is blocked at once and raises the alert "canary-tripwire".
+#     A canary is a string planted where nobody should send it back: in a system prompt, a decoy
+#     file, an unused credential. Set your own through the environment; none are active by default.
+#   - Text hidden in base64, hex, URL encoding or ROT13 is decoded, and the guards judge the decoded
+#     text as well. This costs extra guard calls only for inputs that contain such encodings.
+#     Its effect on detection and false alarms was not measured with the guard models: compare
+#     attack runs with this on and off (the policy code changes, so the scheduler runs by itself).
+tier0_precheck:
+  enabled: true
+  gates: [ingress, documents]
+  enable_url_decode: true
+  enable_base64_decode: true
+  enable_hex_decode: true
+  enable_rot13_decode: true
+  max_decoded_variants: 8
+  canary_tokens:
+    - ${CANARY_PROMPT_TOKEN:-}
+    - ${CANARY_FILE_TOKEN:-}
+    - ${CANARY_CRED_TOKEN:-}
 
 # PDF, audio and video. Files are converted to text and stills by pdftotext, pdftoppm and ffmpeg in
 # a child process with limits; the result takes the normal path for untrusted content.

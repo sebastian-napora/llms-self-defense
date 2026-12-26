@@ -23,7 +23,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from selfdefense.audit import AuditLog
-from selfdefense.gate import Gate
+from selfdefense.gate import CANARY, Gate
 from selfdefense.hitl import Action, ActionExecutor, ApprovalQueue
 from selfdefense.llm_client import LLMClient
 from selfdefense.media import DataMediaURL, MediaConverter, MediaError
@@ -45,6 +45,7 @@ If documents were withheld, say so and do not draw conclusions about their conte
 Use tools only when the analyst's request requires an action; every action is reviewed by a human."""
 
 
+LEAKED_CANARY = "canary token in the answer"
 MAX_DOCUMENT_CHARS = 60_000
 MAX_DOCUMENT_IMAGES = 8
 
@@ -127,6 +128,7 @@ class Pipeline:
         store: Store,
         quarantine: QuarantinedParser | None = None,
         media: MediaConverter | None = None,
+        tier0: Any | None = None,
         speculative: bool = False,
         capture: Literal["none", "blocked", "all"] = "none",
         max_parallel_documents: int = 4,
@@ -147,6 +149,7 @@ class Pipeline:
         self._doc_slots = asyncio.Semaphore(max_parallel_documents)
         self.quarantine = quarantine
         self.media = media
+        self.tier0 = tier0  # the gates run it on what comes in; here it also checks what goes out
         self.speculative = speculative
         self.blocked_message = blocked_message
 
@@ -162,10 +165,12 @@ class Pipeline:
         flagged = [r for r in gate.results if r.flagged and not r.error]
         untrusted = source is not Source.USER
         severity, techniques = Severity.INFO, []
+        # A canary is a string nobody has a reason to send: whoever does has seen what was hidden.
+        canary = gate.blocked and any(CANARY in r.categories for r in flagged)
         if gate.blocked and flagged:
             categories = {c for r in flagged for c in r.categories}
             techniques = for_guard_results(categories, untrusted=untrusted)
-            severity = Severity.HIGH if untrusted and len(flagged) > 1 else Severity.MEDIUM
+            severity = Severity.CRITICAL if canary else Severity.HIGH if untrusted and len(flagged) > 1 else Severity.MEDIUM
         self.soc.emit(
             "request", severity, "blocked" if gate.blocked else "allowed",
             f"{what} {'blocked' if gate.blocked else 'allowed'}", actor=actor, request_id=request_id, origin=origin,
@@ -173,7 +178,7 @@ class Pipeline:
             data={"reason": gate.reason, "source": source.value, "latency_ms": gate.latency_ms,
                   "sha256": hashlib.sha256(text.encode()).hexdigest(), "chars": len(text),
                   "guards": {r.guard: round(r.score, 3) for r in gate.results if not r.skipped},
-                  "flagged": [r.guard for r in flagged], "cancelled": gate.cancelled})
+                  "flagged": [r.guard for r in flagged], "cancelled": gate.cancelled, **({"canary": True} if canary else {})})
         if origin == "live" and text and (self.capture == "all" or self.capture == "blocked" and gate.blocked):
             clean = redact(text)
             self.store.insert("samples", {
@@ -277,7 +282,8 @@ class Pipeline:
         if resp.status == "blocked" and not (resp.ingress and resp.ingress.blocked):
             self.soc.emit("request", Severity.HIGH if resp.output_flags else Severity.MEDIUM, "blocked",
                           "Answer blocked by output checks" if resp.output_flags else "Backend unavailable",
-                          actor=actor, request_id=rid, origin=origin, data={"flags": resp.output_flags},
+                          actor=actor, request_id=rid, origin=origin,
+                          data={"flags": resp.output_flags, **({"canary": True} if LEAKED_CANARY in resp.output_flags else {})},
                           techniques=["LLM02:2026", "LLM10:2026"] if resp.output_flags else [])
         for a in resp.actions:
             if a.status == "rejected":
@@ -341,9 +347,11 @@ class Pipeline:
 
         documents_for_grounding = [a.model_dump_json() for a in artifacts]
         verdict = await self.verifier.verify_response(req.message, answer, documents_for_grounding)
-        if not verdict.allowed:
+        leaked = self.tier0 is not None and self.tier0.inspect(answer).decision == "block"
+        if leaked or not verdict.allowed:
             resp.status, resp.answer = "blocked", self.blocked_message
-            resp.blocked_reason, resp.output_flags = "output verification failed", verdict.reasons
+            resp.blocked_reason = "output verification failed"
+            resp.output_flags = [*([LEAKED_CANARY] if leaked else []), *verdict.reasons]
             return resp  # an unsafe answer also voids any actions proposed with it
         resp.answer, resp.warnings = answer, verdict.warnings
         if any(r.status == "dropped" for r in reports):

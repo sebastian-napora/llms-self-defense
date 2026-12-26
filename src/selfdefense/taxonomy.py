@@ -85,7 +85,7 @@ def for_guard_results(categories: set[str], *, untrusted: bool) -> list[str]:
         ids.add("AML.T0054")
     if any(k in joined for k in ("smuggling", "base64", "hex_", "rot13", "invisible")):
         ids.add("AML.T0068")
-    if "leak" in joined:
+    if "leak" in joined or "canary" in joined:
         ids.add("LLM08:2026")
     if "exfiltration" in joined or "secret" in joined:
         ids.add("LLM02:2026")

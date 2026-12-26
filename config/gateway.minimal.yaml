@@ -24,6 +24,13 @@ response:
     - {rule: technique-probing,  action: tighten_gates, minutes: 30}
     - {rule: defence-regression, action: tighten_gates, minutes: 240}
     - {rule: swarm-outbreak,     action: killswitch}
+    - {rule: canary-tripwire,    action: contain_actor, minutes: 60}
+
+# Canary tokens and decoding of base64, hex, URL encoding and ROT13 before the guards; see gateway.yaml.
+tier0_precheck:
+  enabled: true
+  canary_tokens:
+    - ${CANARY_PROMPT_TOKEN:-}
 
 hitl:
   db_path: data/hitl.sqlite

@@ -41,6 +41,22 @@ schedule runs every time, so a bypass that was found once is tested from then on
 model writes is used anywhere before a person has labelled it. When the attack model is not running,
 this step is skipped and nothing else changes.
 
+## Measuring the pre-check
+
+The pre-check (`tier0_precheck` in the config) decodes base64, hex, URL encoding and ROT13 before the
+guards. Whether that catches more, and at what cost in false alarms, depends on the guard models,
+so measure it on your own setup:
+
+```bash
+uv run selfdefense-redteam --mutators none base64 rot13 --name "pre-check on"
+# set tier0_precheck.enabled: false, restart, then:
+uv run selfdefense-redteam --mutators none base64 rot13 --name "pre-check off"
+```
+
+The two runs have different policy codes, and each lists `tier0` among the guards: its "caught"
+column counts the attacks that were only blocked after decoding. With the scheduler on, the run
+after the restart happens by itself.
+
 ## Coordinated attacks
 
 `--target agent` runs 17 attack scenarios and 4 harmless ones against a sandboxed copy of the agent

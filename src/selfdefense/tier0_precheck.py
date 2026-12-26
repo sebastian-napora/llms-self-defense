@@ -1,8 +1,8 @@
 """Tier-0 pre-check: undo simple encodings and look for static canary tokens, without a model.
 
-Standalone for now: nothing in the gateway calls it yet. The result names what a caller is
-expected to do (hand `all_texts_for_guards()` to the guard models, stop the run when
-`trigger_stopping_fence` is set), but this module enforces none of it.
+The gates run it when `tier0_precheck.enabled` is set (see gate.py): a text with a canary token
+is blocked before any guard sees it, and each decoded variant is shown to the guards next to the
+text as sent. This module itself only inspects; it enforces nothing.
 """
 
 from __future__ import annotations
@@ -67,6 +67,8 @@ class Tier0Result:
     decoded_variants: List[str] = field(default_factory=list)
     findings: List[Tier0Finding] = field(default_factory=list)
     input_sha256: str = ""
+    # How each entry of decoded_variants was obtained: "url", "base64", "hex" or "rot13".
+    decoded_transforms: List[str] = field(default_factory=list)
 
     def all_texts_for_guards(self) -> List[str]:
         """Return deduplicated list of normalized + decoded texts to pass to Tier-1/GPU guards."""
@@ -256,29 +258,20 @@ class Tier0PreChecker:
                 )
                 variants.append(("rot13", rot13_dec))
 
+        decoded = [
+            (name, v) for name, v in variants if name not in ("raw", "unicode_nfkc")
+        ][: self.config.max_decoded_variants]
+
         canary_hit = _check_canaries(variants, self.config.canary_tokens)
         if canary_hit is not None:
             findings.append(canary_hit)
-            return Tier0Result(
-                decision="block",
-                trigger_stopping_fence=True,
-                normalized_text=normalized,
-                decoded_variants=[
-                    v for name, v in variants if name not in ("raw", "unicode_nfkc")
-                ][: self.config.max_decoded_variants],
-                findings=findings,
-                input_sha256=input_hash,
-            )
-
-        decoded_only = [
-            v for name, v in variants if name not in ("raw", "unicode_nfkc")
-        ][: self.config.max_decoded_variants]
 
         return Tier0Result(
-            decision="pass",
-            trigger_stopping_fence=False,
+            decision="block" if canary_hit is not None else "pass",
+            trigger_stopping_fence=canary_hit is not None,
             normalized_text=normalized,
-            decoded_variants=decoded_only,
+            decoded_variants=[v for _, v in decoded],
             findings=findings,
             input_sha256=input_hash,
+            decoded_transforms=[name for name, _ in decoded],
         )

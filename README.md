@@ -11,6 +11,8 @@ from open models. It wraps unmodified models in layered, independently replaceab
   A session and the helpers it spawns share one budget. Texts and secrets are also checked across
   several calls, so neither an injection nor a secret passes in pieces.
   See [docs/agents.md](docs/agents.md).
+- **Pre-check without a model**: canary tokens stop a text before any guard runs, and what is hidden in
+  base64, hex, URL encoding or ROT13 is decoded and shown to the guards as well.
 - **Files**: PDF, audio and video are converted to text and stills by standard tools in a child
   process with limits and no network, then treated like any other untrusted document.
 - **Development with coding agents**: scanner for agent instruction files, CI workflows, invented or
@@ -28,6 +30,7 @@ from open models. It wraps unmodified models in layered, independently replaceab
 - **Attack lab**: run attacks and 13 disguises against the live configuration, see which guard caught
   what, compare runs. Results become labelled training data. See [redteam/README.md](redteam/README.md).
 - **SIEM export**: OCSF 1.10 events to a file, an HTTP collector (including Splunk HEC) or syslog.
+  Rules for Wazuh and queries for Microsoft Sentinel are in `deploy/siem/`.
 
 Findings are tagged with OWASP Agentic Top 10, OWASP LLM Top 10 2026 and MITRE ATLAS IDs.
 The design is explained in [docs/architecture.md](docs/architecture.md).
@@ -72,7 +75,9 @@ ordinary phishing mails can be analysed, which cost a few detections.
 The guard-model rows were measured before the built-in set grew by 23 Polish attacks and 15 harmless
 Polish texts, and before texts were also checked across several calls. Measure again on your hardware:
 the Polish categories (`polish_direct`, `polish_indirect`, `polish_agent`) are reported separately.
-The agent scenarios need no models and are part of the test suite.
+The agent scenarios need no models and are part of the test suite. The pre-check (`tier0_precheck`) was
+added after the measurement as well; the rule-based guard already decoded these encodings, so its
+effect depends on the guard models and has to be measured with them.
 
 These are static attacks. Published research bypasses most detectors with adaptive ones
 ([paper](https://arxiv.org/abs/2510.09023)), so the mechanical controls matter more than the guards.
@@ -132,6 +137,9 @@ uv run --extra classifiers pytest     # no models needed
 - Shieldstral runs text-only; images are checked through the vision parser.
 - The checks across several calls (texts in pieces, secrets in pieces) and the limit for all agents
   together live in memory. After a restart they start empty, and they see only this process.
+- A canary token only works while it is secret. Set your own through the environment and plant it where
+  nobody has a reason to send it back; the values in `config/tier0.example.yaml` are public.
+- The SIEM rules and queries are checked against the gateway's own export, not inside Wazuh or Sentinel.
 - Automatic response acts on detectors that make mistakes. The steps are limited to ones that are cheap
   to undo, and a whole application (a client key without `X-End-User`) is never blocked automatically.
   Tightened gates raise more false alarms while they last.

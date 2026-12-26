@@ -164,9 +164,31 @@ of injected content. Stopping the victim would let whoever writes that content s
 | Prompt infection: an instruction copies itself between agents | messages between agents are scanned and delivered as data |
 | Collusion: agents delegate, vouch for or borrow an approval | approvals are bound to one session and one exact call; a helper inherits everything its parent saw |
 | Replay: an approved call is repeated or fired several times at once | an approval is used up by its first use and is void after `approval_ttl_s` |
+| Encoded payloads: the instruction is wrapped in base64, hex, URL encoding or ROT13 | the pre-check decodes it and the guards judge the decoded text as well |
 
 Each row is a scenario in the attack lab and a test that shows the attack getting through when the
 control is turned off.
+
+## Pre-check without a model
+
+A gate can run a pre-check before its guards (`tier0_precheck.py`, section `tier0_precheck`):
+
+- **Canary tokens.** A canary is a string planted where nobody should ever send it back: in a system
+  prompt, a decoy file, an unused credential. A text that contains one, also inside base64, hex or
+  URL encoding, is blocked before any guard runs, and the event raises the alert `canary-tripwire`.
+  The same check covers the model's answer, an agent's final output, its messages and the
+  arguments of its external tools. Who sent it decides what follows: a user who sends a canary has
+  seen something hidden and can be blocked by a playbook; an agent that received one in a tool
+  result is the victim and is left running; an agent that tries to send one out has broken a rule.
+  The tokens themselves are never logged or exported, only a short hash.
+- **Decoding.** Text hidden in base64, hex, URL encoding or ROT13 is decoded, and the guards judge
+  each decoded text next to the text as sent. The rule-based guard decoded these already; what this
+  adds is that the guard models see the decoded text too. A gate result then carries one extra
+  entry, `tier0`, so the attack lab shows how often decoding made the difference. Text that only
+  had invisible characters removed is not sent again: earlier tests showed no gain from that.
+
+Ordinary text costs nothing extra. An input with such an encoding costs one more round of guard
+calls per decoded text, eight at most.
 
 ## Files
 

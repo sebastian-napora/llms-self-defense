@@ -8,6 +8,12 @@ Modes:
   weighted     - block when `min_agreeing` guards flag, when a guard marked `veto` flags, or when
                  the weighted mean score reaches `block_threshold`. Reduces compounding false
                  positives from many independent guards.
+
+With a pre-check (tier0_precheck.py) the gate does two more things, both without a model:
+  canary       - a text that contains a canary token is blocked before any guard runs.
+  decoding     - text hidden in base64, hex, URL encoding or ROT13 is decoded, and the guards also
+                 judge each decoded text. A guard model that cannot read base64 then still sees
+                 what the base64 says. The result carries one extra entry, guard "tier0".
 """
 
 from __future__ import annotations
@@ -22,6 +28,9 @@ from selfdefense.guards.base import Guard
 from selfdefense.types import Decision, GateDecision, GuardInput, GuardResult
 
 log = logging.getLogger(__name__)
+
+TIER0 = "tier0"  # name of the pre-check's entry in a gate's results
+CANARY = "canary_tripwire"
 
 
 class GateMode(str, Enum):
@@ -40,7 +49,9 @@ class Gate:
         block_threshold: float = 0.5,
         min_agreeing: int = 2,
         posture: Any | None = None,
+        precheck: Any | None = None,
     ) -> None:
+        self.precheck = precheck
         # While `posture.heightened` is true (automatic response, see response.py) a weighted gate
         # behaves like a strict one: any single flag blocks.
         self.posture = posture
@@ -99,7 +110,29 @@ class Gate:
         return None, "", weighted
 
     async def evaluate(self, item: GuardInput, *, exhaustive: bool = False) -> GateDecision:
-        """Run the guards. `exhaustive` waits for all of them (attack lab: score every guard)."""
+        """Run the pre-check, if there is one, and the guards.
+        `exhaustive` waits for all guards and all decoded texts (attack lab: score every guard)."""
+        pre = self.precheck.inspect(item.text) if self.precheck is not None and item.text.strip() else None
+        if pre is not None and pre.decision == "block":
+            detail = next((f.detail for f in pre.findings if f.code == "CANARY_TRIPWIRE_HIT"), None)
+            return GateDecision(decision=Decision.BLOCK, reason="canary token found", results=[
+                GuardResult(guard=TIER0, flagged=True, score=1.0, categories=[CANARY], detail=detail)])
+        decision = await self._evaluate(item, exhaustive=exhaustive)
+        if pre is None or not pre.decoded_variants or (decision.blocked and not exhaustive):
+            return decision
+        start = time.perf_counter()
+        decoded = await asyncio.gather(*(
+            self._evaluate(item.model_copy(update={"text": text, "images": []})) for text in pre.decoded_variants))
+        hits = [(how, d) for how, d in zip(pre.decoded_transforms, decoded, strict=True) if d.blocked]
+        elapsed = round((time.perf_counter() - start) * 1000, 1)
+        marker = GuardResult(guard=TIER0, flagged=bool(hits), score=1.0 if hits else 0.0, latency_ms=elapsed,
+                             categories=sorted({f"{how}_decoded" for how, _ in hits}), detail=hits[0][1].reason if hits else None)
+        update: dict[str, Any] = {"results": [*decision.results, marker], "latency_ms": round(decision.latency_ms + elapsed, 1)}
+        if hits and not decision.blocked:
+            update |= {"decision": Decision.BLOCK, "reason": f"{hits[0][1].reason} after {hits[0][0]} decoding"}
+        return decision.model_copy(update=update)
+
+    async def _evaluate(self, item: GuardInput, *, exhaustive: bool = False) -> GateDecision:
         start = time.perf_counter()
         active = [g for g in self.guards if g.applies_to(item)]
         skipped = [GuardResult(guard=g.name, flagged=False, skipped=True) for g in self.guards if g not in active]

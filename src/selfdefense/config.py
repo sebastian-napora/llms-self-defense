@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from selfdefense import __version__
 from selfdefense.agents import AgentGuard, SwarmCfg
@@ -39,6 +39,7 @@ from selfdefense.router import Route, Router
 from selfdefense.scheduler import RedTeamScheduler, ScheduleCfg
 from selfdefense.soc import RULES, SiemExporter, Soc, SocCfg
 from selfdefense.store import Store
+from selfdefense.tier0_precheck import Tier0Config, Tier0PreChecker
 from selfdefense.tools import ToolAllowlist, ToolSpec
 from selfdefense.types import Source
 
@@ -141,6 +142,31 @@ class LabCfg(BaseModel):
     generate: GenerateCfg = GenerateCfg()
 
 
+class Tier0Cfg(BaseModel):
+    """Pre-check without a model, run by the listed gates before their guards (tier0_precheck.py)."""
+
+    enabled: bool = False
+    gates: list[Literal["ingress", "documents", "rescan"]] = Field(default_factory=lambda: ["ingress", "documents"])
+    enable_unicode_norm: bool = True
+    enable_url_decode: bool = True
+    enable_base64_decode: bool = True
+    enable_hex_decode: bool = True
+    enable_rot13_decode: bool = True
+    max_decoded_variants: int = Field(8, ge=0, le=32, description="Decoded texts per input that the guards also judge")
+    max_input_chars: int = Field(200_000, ge=1000)
+    # Strings planted where nobody should ever send them back: a system prompt, a decoy file, an
+    # unused credential. Keep them out of this file; `${VAR:-}` entries that are not set are dropped.
+    canary_tokens: list[str] = Field(default_factory=list)
+
+    @field_validator("canary_tokens")
+    @classmethod
+    def _usable(cls, tokens: list[str]) -> list[str]:
+        tokens = [t for t in tokens if t]
+        if short := [t for t in tokens if len(t) < 8]:
+            raise ValueError(f"{len(short)} canary token(s) are shorter than 8 characters: they would match ordinary text")
+        return tokens
+
+
 class SdlcCfg(BaseModel):
     approved_packages: list[str] = Field(default_factory=list)
 
@@ -153,6 +179,7 @@ class Config(BaseModel):
     lab: LabCfg = LabCfg()
     response: ResponseCfg = ResponseCfg()
     media: MediaCfg = MediaCfg()
+    tier0_precheck: Tier0Cfg = Tier0Cfg()
     auth: AuthCfg = AuthCfg()
     audit: AuditCfg = AuditCfg()
     hitl: HitlCfg = HitlCfg()
@@ -176,6 +203,9 @@ def load_config(path: str | Path) -> Config:
 def fingerprint(cfg: Config) -> str:
     """Identifies the policy a run was measured with. Endpoint addresses do not matter, models do."""
     policy = cfg.model_dump(mode="json", include={"guards", "gates", "quarantine", "output", "tools", "swarm", "media"})
+    # The canary tokens themselves stay out of the policy code: it is shown in logs and dashboards.
+    policy["tier0"] = cfg.tier0_precheck.model_dump(mode="json", exclude={"canary_tokens"}) | {
+        "canaries": len(cfg.tier0_precheck.canary_tokens)}
     policy["version"] = __version__
     policy["models"] = {k: e.model for k, e in cfg.endpoints.items()}
     return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()[:12]
@@ -280,10 +310,17 @@ def build_from_config(cfg: Config) -> Built:
     store = Store(cfg.soc.db_path)
     store.prune_events(cfg.soc.retention_days)
     posture = Posture(store)
+    t0 = cfg.tier0_precheck
+    precheck = Tier0PreChecker(Tier0Config(
+        canary_tokens=tuple(t0.canary_tokens), enable_unicode_norm=t0.enable_unicode_norm, enable_url_decode=t0.enable_url_decode,
+        enable_base64_decode=t0.enable_base64_decode, enable_hex_decode=t0.enable_hex_decode,
+        enable_rot13_decode=t0.enable_rot13_decode, max_decoded_variants=t0.max_decoded_variants,
+        max_input_chars=t0.max_input_chars)) if t0.enabled else None
 
     def gate(key: str) -> Gate:
         gc = cfg.gates[key]
         return Gate([guards[n] for n in gc.guards], mode=gc.mode, timeout_s=gc.timeout_s, posture=posture,
+                    precheck=precheck if key in t0.gates else None,
                     fail_closed=gc.fail_closed, block_threshold=gc.block_threshold, min_agreeing=gc.min_agreeing)
 
     quarantine = None
@@ -327,6 +364,7 @@ def build_from_config(cfg: Config) -> Built:
         audit=AuditLog(cfg.audit.path, log_payloads=cfg.audit.log_payloads),
         quarantine=quarantine,
         media=media,
+        tier0=precheck,
         speculative=cfg.pipeline.speculative,
         blocked_message=cfg.pipeline.blocked_message,
     )

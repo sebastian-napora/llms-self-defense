@@ -181,7 +181,8 @@ def _outbreak(e: dict[str, Any], store: Store) -> bool:
 
 RULES: list[Rule] = [
     Rule("high-severity", "High-severity detection", Severity.HIGH,
-         lambda e, s: e["severity"] >= Severity.HIGH and e["kind"] not in ("containment", "integrity", "regression", "swarm"),
+         lambda e, s: e["severity"] >= Severity.HIGH and not e["data"].get("canary")
+         and e["kind"] not in ("containment", "integrity", "regression", "swarm"),
          key=lambda e: f"{e['actor']}|{e['title']}", description="Any single event of severity high or above"),
     Rule("repeat-attacker", "Repeated blocked requests from one actor", Severity.HIGH,
          lambda e, s: e["outcome"] == "blocked" and bool(e["actor"]) and _recent(s, e, 300) >= 5,
@@ -200,6 +201,10 @@ RULES: list[Rule] = [
     Rule("defence-regression", "Defences got weaker", Severity.HIGH,
          lambda e, s: e["kind"] == "regression", key=lambda e: str(e["data"].get("plan", "-")),
          description="A scheduled attack run did worse than the one before, or an agent scenario got through"),
+    Rule("canary-tripwire", "A canary token was seen", Severity.CRITICAL,
+         lambda e, s: bool(e["data"].get("canary")),
+         description="A string planted in a system prompt, decoy file or unused credential came back in a request, "
+                     "a tool result, an answer or an agent's arguments"),
     Rule("swarm-outbreak", "Several agents are out of control", Severity.CRITICAL, _outbreak, key=lambda e: "swarm",
          description="The call limit for all agents was hit, or two agents were quarantined within 10 minutes"),
 ]
