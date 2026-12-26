@@ -245,16 +245,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Scan code and agent files for agentic-SDLC risks")
     parser.add_argument("paths", nargs="+", help="files, or git repositories to scan as tracked by git")
     parser.add_argument("--approved", help="file with approved package names, one per line")
+    parser.add_argument("--exclude", action="append", default=[], help="path pattern to leave out, e.g. attack samples")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     files: list[SourceFile] = []
-    skipped = 0
+    skipped = excluded = 0
     for root in map(Path, args.paths):
         names = [root]
         if root.is_dir():
             listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True)  # noqa: S603, S607
             names = [root / n for n in listed.stdout.decode().split("\0") if n]
         for p in names:
+            if any(p.match(pattern) for pattern in args.exclude):
+                excluded += 1
+                continue
             try:
                 files.append(SourceFile(path=str(p), content=p.read_text(encoding="utf-8")))
             except (OSError, ValueError):  # binary, unreadable or larger than the limit
@@ -266,6 +270,6 @@ def main() -> None:
     else:
         for f in report["findings"]:
             print(f"{f['severity']:8s} {f['file']}:{f['line']}  {f['rule']}: {f['message']}")
-        print(f"{report['files']} files scanned, {skipped} skipped (binary or too large), "
+        print(f"{report['files']} files scanned, {skipped} skipped (binary or too large), {excluded} excluded, "
               f"{report['suppressed']} suppressed, counts: {report['counts']}")
     sys.exit(0 if report["passed"] else 1)
