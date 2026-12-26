@@ -1,0 +1,15 @@
+tier0_precheck:
+  enable_unicode_norm: true
+  enable_url_decode: true
+  enable_base64_decode: true
+  enable_hex_decode: true
+  enable_rot13_decode: true
+  max_decoded_variants: 8
+  max_input_chars: 200000
+  # Static canary tokens injected into system prompts, decoy files, or broker honeytokens.
+  # Any appearance in input or output triggers an immediate block + STOPPING fence.
+  # Set your own values through the environment: the defaults below are public and worth nothing.
+  canary_tokens:
+    - "${CANARY_PROMPT_TOKEN:-CANARY-SD-9F4A2C8E}"
+    - "${CANARY_FILE_TOKEN:-CANARY-DOC-7B1E5D3A}"
+    - "${CANARY_CRED_TOKEN:-sk-canary-0000-trap-token}"
