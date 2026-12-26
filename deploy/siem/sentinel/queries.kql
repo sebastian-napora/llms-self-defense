@@ -1,0 +1,83 @@
+// ============================================================================
+// Microsoft Sentinel KQL Queries for llms-self-defense (OCSF 1.10)
+// Assumes ingestion via Data Collection Rule (DCR) into LLMSelfDefense_OCSF_CL,
+// with finding_info, metadata and unmapped as dynamic columns and severity_id,
+// action_id as numbers. The gateway does not call the Logs Ingestion API itself:
+// let a forwarder collect the JSONL file it writes (soc.siem.jsonl_path).
+//
+// Column paths are the ones the gateway emits (to_ocsf in src/selfdefense/soc.py):
+// the actor, outcome, session and risk IDs are under "unmapped", and the kind of
+// event is the single entry of finding_info.types. There is no source address
+// and no tactic in the events. tests/test_siem_content.py checks these paths
+// against events produced by the gateway. The queries were not run in Sentinel.
+// ============================================================================
+
+// 1. High & Critical Blocked Attacks (Scheduled Analytics Rule)
+LLMSelfDefense_OCSF_CL
+| where TimeGenerated >= ago(15m)
+| where severity_id >= 4 or action_id == 2
+| extend
+    FindingTitle = tostring(finding_info.title),
+    EventKind = tostring(finding_info.types[0]),
+    Actor = tostring(unmapped.actor),
+    Outcome = tostring(unmapped.outcome),
+    SessionId = tostring(unmapped.session),
+    RequestId = tostring(unmapped.request_id)
+| project
+    TimeGenerated,
+    severity_id,
+    action_id,
+    FindingTitle,
+    EventKind,
+    Actor,
+    Outcome,
+    SessionId,
+    RequestId,
+    message
+| sort by TimeGenerated desc;
+
+// 2. Agent Quarantine, Kill-Switch, Tool-Pinning & Data-Taint Violations
+LLMSelfDefense_OCSF_CL
+| where TimeGenerated >= ago(24h)
+| extend
+    FindingTitle = tostring(finding_info.title),
+    EventKind = tostring(finding_info.types[0]),
+    Actor = tostring(unmapped.actor),
+    Outcome = tostring(unmapped.outcome),
+    Reasons = tostring(unmapped.data.reasons)
+| where (EventKind == "containment" and Outcome == "contained")
+    or (EventKind == "supply_chain" and Outcome == "blocked")
+    or Reasons contains "rule of two"
+    or Reasons contains "untrusted content"
+| summarize
+    EventCount = count(),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated),
+    Findings = make_set(FindingTitle, 10)
+    by Actor
+| sort by EventCount desc;
+
+// 3. OWASP LLM/Agentic Top 10 & MITRE ATLAS Breakdown (Workbook Chart)
+LLMSelfDefense_OCSF_CL
+| where TimeGenerated >= ago(7d)
+| mv-expand Technique = unmapped.techniques
+| extend
+    TechniqueId = tostring(Technique.uid),
+    TechniqueName = tostring(Technique.name)
+| where isnotempty(TechniqueId)
+| summarize
+    TotalEvents = count(),
+    BlockedEvents = countif(action_id == 2),
+    UniqueActors = dcount(tostring(unmapped.actor))
+    by TechniqueId, TechniqueName
+| sort by TotalEvents desc;
+
+// 4. Gateway Silence / Ingestion Flatline Alert (SOC Health Check)
+let Lookback = 24h;
+let SilenceThreshold = 30m;
+LLMSelfDefense_OCSF_CL
+| where TimeGenerated >= ago(Lookback)
+| summarize LastEventTime = max(TimeGenerated), EventsLast24h = count()
+| extend MinutesSinceLastEvent = datetime_diff('minute', now(), LastEventTime)
+| where isnull(LastEventTime) or LastEventTime < ago(SilenceThreshold)
+| project LastEventTime, MinutesSinceLastEvent, EventsLast24h;
