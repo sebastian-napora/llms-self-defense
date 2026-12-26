@@ -1,0 +1,119 @@
+<!--
+  Wazuh Custom Rules for llms-self-defense (OCSF 1.10)
+  Rule IDs: 100500 - 100599
+  Maps OCSF severity_id, gateway decisions, containment, approvals, tool
+  supply-chain findings and code-scan results into Wazuh alerts.
+
+  Field names are the ones the gateway emits (to_ocsf in src/selfdefense/soc.py):
+    finding_info.types   one entry, the kind of event: request, agent, containment,
+                         supply_chain, sdlc, auth, ...
+    unmapped.actor       client key and end user ("app/eve"), agent name, analyst, or "ip:..."
+    unmapped.outcome     allowed, blocked, contained, released, approval, ok, error
+    unmapped.data        details of the event, for example unmapped.data.reasons
+  tests/test_siem_content.py checks every rule here against events produced by the
+  gateway, so a change to the export shows up as a failing test.
+
+  Not run through wazuh-logtest. Check there how your Wazuh version presents JSON
+  arrays (finding_info.types, unmapped.data.reasons) and which of two matching
+  sibling rules it reports.
+-->
+<group name="llms_self_defense,ai_security,ocsf,">
+
+  <!-- Base rule: match any OCSF event emitted by llms-self-defense -->
+  <rule id="100500" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="metadata.product.name">llms-self-defense</field>
+    <description>llms-self-defense: OCSF event received ($(finding_info.title))</description>
+  </rule>
+
+  <!-- Also match if decoded via the syslog child decoder -->
+  <rule id="100501" level="3">
+    <decoded_as>llms-self-defense</decoded_as>
+    <field name="metadata.product.name">llms-self-defense</field>
+    <description>llms-self-defense: OCSF syslog event received ($(finding_info.title))</description>
+  </rule>
+
+  <!-- Severity mapping: Medium (OCSF severity_id = 3) -->
+  <rule id="100510" level="6">
+    <if_sid>100500,100501</if_sid>
+    <field name="severity_id">^3$</field>
+    <description>llms-self-defense [Medium]: $(finding_info.title) - $(message)</description>
+    <group>ocsf_medium,</group>
+  </rule>
+
+  <!-- Severity mapping: High (OCSF severity_id = 4) -->
+  <rule id="100511" level="10">
+    <if_sid>100500,100501</if_sid>
+    <field name="severity_id">^4$</field>
+    <description>llms-self-defense [High]: $(finding_info.title) - $(message)</description>
+    <group>ocsf_high,</group>
+  </rule>
+
+  <!-- Severity mapping: Critical / Fatal (OCSF severity_id = 5 or 6) -->
+  <rule id="100512" level="14">
+    <if_sid>100500,100501</if_sid>
+    <field name="severity_id">^5$|^6$</field>
+    <description>llms-self-defense [Critical]: $(finding_info.title) - $(message)</description>
+    <group>ocsf_critical,</group>
+  </rule>
+
+  <!-- The gateway blocked or contained something: an injection, a tool call, a code scan, a rejected key -->
+  <rule id="100520" level="8">
+    <if_sid>100500,100501</if_sid>
+    <field name="action_id">^2$</field>
+    <description>llms-self-defense: BLOCKED ($(finding_info.title))</description>
+    <group>llm_block,</group>
+  </rule>
+
+  <!-- Repeated blocked attempts from the same actor (Brute-force / probing) -->
+  <rule id="100521" level="12" frequency="5" timeframe="120">
+    <if_matched_sid>100520</if_matched_sid>
+    <same_field>unmapped.actor</same_field>
+    <description>llms-self-defense: Multiple blocked LLM attacks (5+ in 2 min) from $(unmapped.actor)</description>
+    <group>llm_attack_burst,reconnaissance,</group>
+  </rule>
+
+  <!-- Agent quarantined, kill switch triggered, or another automatic containment step -->
+  <rule id="100530" level="13">
+    <if_sid>100500,100501</if_sid>
+    <field name="finding_info.types">containment</field>
+    <field name="unmapped.outcome">^contained$</field>
+    <description>llms-self-defense: Containment: $(finding_info.title)</description>
+    <group>agent_quarantine,owasp_agentic,</group>
+  </rule>
+
+  <!-- Tool definition changed after approval, carries hidden orders, or shadows a pinned tool -->
+  <rule id="100531" level="11">
+    <if_sid>100500,100501</if_sid>
+    <field name="finding_info.types">supply_chain</field>
+    <field name="unmapped.outcome">^blocked$</field>
+    <description>llms-self-defense: Tool-pinning violation: $(finding_info.title)</description>
+    <group>mcp_security,owasp_agentic,</group>
+  </rule>
+
+  <!-- Human approval required for sensitive agent action -->
+  <rule id="100532" level="7">
+    <if_sid>100500,100501</if_sid>
+    <field name="unmapped.outcome">^approval$</field>
+    <description>llms-self-defense: Human approval requested ($(finding_info.title))</description>
+    <group>agent_approval,</group>
+  </rule>
+
+  <!-- Data taint: untrusted input, sensitive data and an external effect met in one agent session -->
+  <rule id="100533" level="11">
+    <if_sid>100500,100501</if_sid>
+    <field name="unmapped.data.reasons">rule of two|untrusted content</field>
+    <description>llms-self-defense: Agent data-taint rule applied by $(unmapped.actor) ($(finding_info.title))</description>
+    <group>agent_taint,owasp_agentic,</group>
+  </rule>
+
+  <!-- Coding-agent scanner found secrets, risky code, or look-alike packages -->
+  <rule id="100540" level="10">
+    <if_sid>100500,100501</if_sid>
+    <field name="finding_info.types">sdlc</field>
+    <field name="unmapped.outcome">^blocked$</field>
+    <description>llms-self-defense: Coding-agent scanner flagged $(finding_info.title)</description>
+    <group>supply_chain,secret_leak,</group>
+  </rule>
+
+</group>

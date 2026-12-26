@@ -1,0 +1,9 @@
+<!--
+  Add to /var/ossec/etc/ossec.conf on the host running llms-self-defense.
+  The gateway writes this file only when told to: set SIEM_JSONL in deploy/.env
+  (soc.siem.jsonl_path in config/gateway.yaml) to the same path.
+-->
+<localfile>
+  <log_format>json</log_format>
+  <location>/var/log/llms-self-defense/ocsf-events.jsonl</location>
+</localfile>

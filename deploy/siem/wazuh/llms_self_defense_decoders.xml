@@ -1,0 +1,11 @@
+<!--
+  Wazuh Custom Decoder for llms-self-defense (OCSF 1.10)
+  Use this if forwarding OCSF events over syslog (soc.siem.syslog_host). The gateway
+  sends RFC 5424 lines with the program name "selfdefense" followed by the JSON event.
+  If tailing a raw JSONL file via <log_format>json</log_format>, Wazuh's
+  built-in 'json' decoder handles it automatically.
+-->
+<decoder name="llms-self-defense">
+  <program_name>^selfdefense$</program_name>
+  <plugin_decoder offset="after_prematch">JSON_Decoder</plugin_decoder>
+</decoder>
