@@ -22,12 +22,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from selfdefense import sdlc
-from selfdefense.agents import AgentError, ContentDecision, ToolDecision
+from selfdefense.agents import AgentError, ContentDecision, ToolDecision, Verdict
 from selfdefense.attacklab import RunRequest
 from selfdefense.auth import SESSION_S, Auth, RateLimiter
 from selfdefense.config import Built
 from selfdefense.hitl import Action, ActionStateError
-from selfdefense.pipeline import ChatRequest, ChatResponse
+from selfdefense.media import DataMediaURL, MediaError
+from selfdefense.pipeline import MAX_DOCUMENT_CHARS, ChatRequest, ChatResponse
 from selfdefense.soc import Severity
 from selfdefense.types import ActionStatus, DataImageURL, GateDecision, Source
 
@@ -87,9 +88,15 @@ class ToolCallRequest(BaseModel):
 
 
 class ContentRequest(BaseModel):
-    text: str = Field(..., max_length=60_000)
+    text: str = Field("", max_length=MAX_DOCUMENT_CHARS)
+    media: DataMediaURL | None = Field(None, description="A PDF, audio or video file a tool returned")
     origin: str = Field("tool", max_length=200)
     kind: Literal["tool_result", "memory"] = "tool_result"
+
+
+class ReleaseRequest(BaseModel):
+    actor: str | None = Field(None, max_length=300, description="Lift the block on this actor")
+    gates: bool = Field(False, description="End the tightened gates")
 
 
 class MessageRequest(BaseModel):
@@ -113,6 +120,8 @@ class ScanRequest(BaseModel):
 
 def build_app(built: Built) -> FastAPI:
     cfg, pipeline, soc, store, agents, lab = built.cfg, built.pipeline, built.soc, built.store, built.agents, built.lab
+    scheduler, responder, media = built.scheduler, built.responder, built.media
+    background: set[asyncio.Task] = set()
     auth = Auth(disabled=cfg.auth.disabled)
     if auth.disabled:
         log.warning("API key auth is DISABLED - do not expose this gateway beyond localhost")
@@ -125,13 +134,27 @@ def build_app(built: Built) -> FastAPI:
             await asyncio.to_thread(soc.verify_chain)
             await asyncio.sleep(3600)
 
+    async def _anchor_log() -> None:
+        while True:
+            await asyncio.sleep(cfg.soc.anchor_minutes * 60)
+            await asyncio.to_thread(soc.anchor)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        task = asyncio.create_task(_verify_log())
+        tasks = [asyncio.create_task(_verify_log())]
+        if cfg.soc.anchor_minutes > 0:
+            tasks.append(asyncio.create_task(_anchor_log()))
+        if cfg.lab.schedule.enabled:
+            tasks.append(asyncio.create_task(scheduler.loop()))
         soc.emit("system", Severity.INFO, "ok", "Gateway started", data={"policy": lab.fingerprint})
+        if cfg.media.enabled:
+            await media.probe()
         yield
-        task.cancel()
+        for task in [*tasks, *background]:
+            task.cancel()
         soc.emit("system", Severity.LOW, "ok", "Gateway stopped")
+        if cfg.soc.anchor_minutes > 0:
+            soc.anchor()  # what was logged up to the stop cannot be cut off unnoticed later
         await built.aclose()
 
     app = FastAPI(title="LLM Self-Defense Gateway", version="0.2.0", lifespan=lifespan, docs_url=None, redoc_url=None,
@@ -163,11 +186,19 @@ def build_app(built: Built) -> FastAPI:
             soc.emit("auth", Severity.LOW, "blocked", f"Rejected {what}", actor=f"ip:{ip}", data={"path": request.url.path})
         return HTTPException(401, "invalid or missing credentials")
 
+    def _refuse_blocked(request: Request, *actors: str) -> None:
+        """Actors the automatic response has blocked get the same answer whatever they send."""
+        ip = request.client.host if request.client else "?"
+        if any(responder.blocklist.blocked(a) for a in (f"ip:{ip}", *actors)):
+            raise HTTPException(403, "blocked by policy")
+
     async def client_auth(request: Request, x_api_key: str = Header(""), x_end_user: str = Header("", max_length=100)) -> str:
+        _refuse_blocked(request)
         name = auth.client(x_api_key)
         if name is None:
             raise _denied(request, "client key")
         actor = f"{name}/{x_end_user}" if x_end_user else name
+        _refuse_blocked(request, name, actor)
         if not limiter.allow(actor):
             raise HTTPException(429, "rate limit exceeded")
         return actor
@@ -185,6 +216,7 @@ def build_app(built: Built) -> FastAPI:
         return name
 
     async def agent_auth(request: Request, x_agent_token: str = Header("")) -> str:
+        _refuse_blocked(request)
         try:
             agent = agents.authenticate(x_agent_token)
         except AgentError:
@@ -238,7 +270,22 @@ def build_app(built: Built) -> FastAPI:
 
     @app.post("/v1/agents/sessions/{sid}/content", dependencies=[Depends(slot)])
     async def content(sid: str, req: ContentRequest, agent: str = Depends(agent_auth)) -> ContentDecision:
-        return (await agents.content(agent, sid, req.text, req.origin, req.kind)).public()
+        text, images = req.text, []
+        if req.media:
+            agents.check_session(agent, sid)  # before any work is spent on the file
+            try:
+                converted = await media.convert(req.media)
+                text, images = f"{text}\n\n{converted.text}".strip(), converted.images
+                if len(text) > MAX_DOCUMENT_CHARS:
+                    raise MediaError("the file holds more text than one tool result may carry")
+            except MediaError as exc:
+                soc.emit("agent", Severity.MEDIUM, "blocked", f"File from {req.origin[:80]} refused", actor=agent, session=sid,
+                         data={"reason": str(exc), "victim": True})
+                return ContentDecision(verdict=Verdict.DENY, reasons=["blocked by policy"],
+                                       content="[content withheld by the security gateway]")
+        if not text.strip() and not images:
+            raise HTTPException(422, "text or media is required")
+        return (await agents.content(agent, sid, text, req.origin, req.kind, images)).public()
 
     @app.post("/v1/agents/sessions/{sid}/message", dependencies=[Depends(slot)])
     async def message(sid: str, req: MessageRequest, agent: str = Depends(agent_auth)) -> ContentDecision:
@@ -293,6 +340,7 @@ def build_app(built: Built) -> FastAPI:
 
     @app.post("/v1/soc/login")
     async def login(req: LoginRequest, request: Request, response: Response) -> dict:
+        _refuse_blocked(request)
         ip = request.client.host if request.client else "?"
         if not login_limiter.allow(ip):
             raise HTTPException(429, "too many attempts, wait a minute")
@@ -332,6 +380,11 @@ def build_app(built: Built) -> FastAPI:
                                    ("rescan", pipeline.rescan_gate))},
             "output_checks": [g.name for g in pipeline.verifier.response_guards],
             "quarantine_parser": pipeline.quarantine is not None, "capture": cfg.pipeline.capture,
+            "media": media.status(), "posture": responder.posture.status(),
+            "tier0": {"enabled": cfg.tier0_precheck.enabled, "gates": cfg.tier0_precheck.gates if cfg.tier0_precheck.enabled else [],
+                      "canaries": len(cfg.tier0_precheck.canary_tokens),
+                      "decodes": [n for n in ("url", "base64", "hex", "rot13") if getattr(cfg.tier0_precheck, f"enable_{n}_decode")]},
+            "scheduler": {k: v for k, v in scheduler.status().items() if k in ("enabled", "state", "last_run", "next_run")},
         }
 
     @app.get("/v1/soc/events")
@@ -404,6 +457,41 @@ def build_app(built: Built) -> FastAPI:
     @app.post("/v1/soc/tools/{name}/approve")
     async def approve_tool(name: str, who: str = Depends(analyst_auth)) -> dict:
         return agents.approve_tool(name, who)
+
+    # ---- SOC: what the gateway does on its own -------------------------------------------------
+
+    def _in_background(coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        background.add(task)
+        task.add_done_callback(background.discard)
+
+    @app.get("/v1/soc/defence")
+    async def defence(_who: str = Depends(analyst_auth)) -> dict:
+        return {"scheduler": scheduler.status(), "response": responder.status(), "media": media.status()}
+
+    @app.post("/v1/soc/defence/run")
+    async def defence_run(who: str = Depends(analyst_auth)) -> dict:
+        """Start the scheduled attack runs now."""
+        if scheduler.state != "idle":
+            raise HTTPException(409, "the scheduled runs are in progress")
+        _in_background(scheduler.run_once(f"started by {who}"))
+        return {"started": True}
+
+    @app.post("/v1/soc/defence/release")
+    async def defence_release(req: ReleaseRequest, who: str = Depends(analyst_auth)) -> dict:
+        return responder.release(who, actor=req.actor, gates=req.gates)
+
+    @app.post("/v1/soc/runs/{run_id}/variants")
+    async def run_variants(run_id: str, _who: str = Depends(analyst_auth)) -> dict:
+        """Have the attack model rewrite the attacks this run missed, and run the variants."""
+        if scheduler.generator is None:
+            raise HTTPException(409, "no attack model is configured (lab.generate.endpoint)")
+        if store.one("SELECT id FROM runs WHERE id = ?", (run_id,)) is None:
+            raise HTTPException(404, "run not found")
+        if lab.busy or scheduler.state != "idle":
+            raise HTTPException(409, "another run is in progress")
+        _in_background(scheduler.variants(run_id))
+        return {"started": True}
 
     # ---- SOC: attack lab and dataset -----------------------------------------------------------
 

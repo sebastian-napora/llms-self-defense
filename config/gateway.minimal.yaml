@@ -9,6 +9,29 @@ audit:
 soc:
   db_path: data/soc.sqlite
 
+# Scheduled attack runs and automatic response, as in gateway.yaml but without an attack model.
+lab:
+  schedule:
+    enabled: true
+    runs:
+      - {target: agent}
+      - {target: guards, mutators: [none, zero_width, homoglyph, base64]}
+
+response:
+  enabled: true
+  playbooks:
+    - {rule: repeat-attacker,    action: contain_actor, minutes: 15}
+    - {rule: technique-probing,  action: tighten_gates, minutes: 30}
+    - {rule: defence-regression, action: tighten_gates, minutes: 240}
+    - {rule: swarm-outbreak,     action: killswitch}
+    - {rule: canary-tripwire,    action: contain_actor, minutes: 60}
+
+# Canary tokens and decoding of base64, hex, URL encoding and ROT13 before the guards; see gateway.yaml.
+tier0_precheck:
+  enabled: true
+  canary_tokens:
+    - ${CANARY_PROMPT_TOKEN:-}
+
 hitl:
   db_path: data/hitl.sqlite
 

@@ -287,11 +287,35 @@ async function codeView() {
   });
   return [head("Code scan"), card(null, h("p", { class: "muted" }, "Checks agent instruction files, CI workflows, dependencies, secrets and risky code. Nothing is executed."), path, h("br"), h("br"), text, h("div", { class: "row" }, pickr, h("button", { class: "primary", onclick: run }, "Scan"))), card("Result", out)];
 }
+// What the gateway does without an analyst: scheduled attack runs, automatic response, file intake.
+function planName(key) {
+  const [target, corpus, disguises] = key.split("|");
+  if (target === "agent") return "Agent scenarios";
+  return `${target === "chat" ? "Whole pipeline" : "Guards"}, ${corpus} attacks${disguises && disguises !== "none" ? `, disguises: ${disguises.split(",").join(", ")}` : ""}`;
+}
+function defenceCard(d) {
+  const sc = d.scheduler, rs = d.response, md = d.media, missing = Object.entries(md.tools).filter(([, ok]) => !ok).map(([n]) => n);
+  const lift = body => act(async () => { await api("/v1/soc/defence/release", body); route(); });
+  return card("Self-defence",
+    h("p", {}, sc.enabled ? state("ok", `Attack runs every ${sc.every_hours} h${sc.on_policy_change ? " and after policy changes" : ""}`) : state("warn", "Scheduled attack runs are off"), " ",
+      h("button", { onclick: act(async () => { await api("/v1/soc/defence/run", {}); toast("Attack runs started. Results appear under Runs."); }) }, "Run now")),
+    h("p", { class: "muted" }, sc.last_run ? `Last run ${when(sc.last_run)}` : "No scheduled run yet", sc.state === "running" ? " · running now" : "", sc.attack_model ? " · attack model writes variants of missed attacks" : ""),
+    table(["Run", "Result", "#Caught", "#False alarms"], sc.verdicts.map(v => h("tr", {}, td("text", planName(v.plan)), td("", state(v.verdict === "ok" ? "ok" : v.verdict === "regression" ? "bad" : "warn", v.verdict), v.reasons && v.reasons.length ? h("div", { class: "small muted" }, v.reasons.join("; ")) : null), td("num", v.detection === undefined ? "–" : pct(v.detection, 1)), td("num", v.false_alarms === undefined ? "–" : pct(v.false_alarms, 1)))), ""),
+    h("p", {}, rs.enabled ? state("ok", `Automatic response: ${rs.playbooks.length} playbooks`) : state("warn", "Automatic response is off"), " ",
+      rs.posture.heightened ? state("bad", "Gates are tightened: one guard's flag blocks") : state("ok", "Gates work normally"), " ",
+      rs.posture.heightened ? h("button", { onclick: lift({ gates: true }) }, "Back to normal") : null),
+    rs.posture.heightened ? h("p", { class: "small muted" }, rs.posture.reason, rs.posture.until ? ` · until ${when(rs.posture.until)}` : " · until lifted") : null,
+    table(["Blocked", "Until", "Why", ""], rs.blocked.map(b => h("tr", {}, td("text", b.actor), td("nowrap", b.until ? when(b.until) : "until lifted"), td("text", b.reason), td("", h("button", { onclick: lift({ actor: b.actor }) }, "Lift")))), ""),
+    h("p", {}, !md.enabled ? state("", "File intake is off") : missing.length ? state("warn", `Files: ${missing.join(", ")} not installed`) : state("ok", "Files: converters installed"), " ",
+      state(md.network === "isolated" ? "ok" : md.network === "shared" ? "warn" : "", md.network === "isolated" ? "converters have no network" : md.network === "shared" ? "converters share the network" : "converter network not checked yet"), " ",
+      state(md.transcriber ? "ok" : "warn", md.transcriber ? "sound is transcribed" : "no transcription: audio files are refused")));
+}
 async function health() {
-  const x = await api("/v1/soc/health"), s = x.siem;
+  const [x, d] = await Promise.all([api("/v1/soc/health"), api("/v1/soc/defence")]), s = x.siem;
   return [head("Health"), h("div", { class: "grid" },
+    defenceCard(d),
     card("Model servers", table(["Server", "Model", "State"], x.endpoints.map(e => h("tr", {}, td("", e.name), td("text", e.model), td("", e.ok ? state("ok", "Up") : state("bad", "Down")))), "No model servers are configured.")),
-    card("Protection", h("p", {}, x.log.ok ? state("ok", `Event log intact (${x.log.checked} events checked)`) : state("bad", "Event log was modified")), h("p", {}, x.quarantine_parser ? state("ok", "Documents are read by the isolated parser") : state("warn", "No parser: all documents are withheld")), h("p", {}, s.enabled ? state(s.failed || s.dropped ? "warn" : "ok", `SIEM export: ${s.sent} sent, ${s.failed} failed, ${s.dropped} dropped`) : state("", "SIEM export is off")), h("p", {}, `Live text storage: ${x.capture}`), h("p", {}, "Policy ", h("code", {}, x.policy)), h("p", {}, `Output checks: ${x.output_checks.join(", ") || "none"}`))),
+    card("Protection", h("p", {}, x.log.ok ? state("ok", `Event log intact (${x.log.checked} events checked)`) : state("bad", x.log.anchor || "Event log was modified")), h("p", {}, x.quarantine_parser ? state("ok", "Documents are read by the isolated parser") : state("warn", "No parser: all documents are withheld")), h("p", {}, s.enabled ? state(s.failed || s.dropped ? "warn" : "ok", `SIEM export: ${s.sent} sent, ${s.failed} failed, ${s.dropped} dropped`) : state("", "SIEM export is off")), h("p", {}, `Live text storage: ${x.capture}`), h("p", {}, "Policy ", h("code", {}, x.policy)), h("p", {}, `Output checks: ${x.output_checks.join(", ") || "none"}`), h("p", {}, x.tier0.enabled ? state(x.tier0.canaries ? "ok" : "warn", `Pre-check: ${x.tier0.canaries} canary token${x.tier0.canaries === 1 ? "" : "s"}, decodes ${x.tier0.decodes.join(", ") || "nothing"}`) : state("", "Pre-check is off")))),
     Object.entries(x.gates).map(([n, g]) => card({ ingress: "User messages", documents: "Documents and tool output", rescan: "Parser output" }[n], h("p", { class: "muted" }, `${g.mode === "strict_veto" ? "Any flag blocks" : "Weighted vote"} · ${g.fail_closed ? "a failing guard blocks" : "a failing guard is ignored"}`), table(["Guard", "#Flags from", "Blocks alone", "#Weight"], g.guards.map(k => h("tr", {}, td("", k.name, k.images && h("span", { class: "tag" }, "images")), td("num", k.threshold), td("", k.veto || g.mode === "strict_veto" ? "Yes" : "No"), td("num", k.weight))), "")))];
 }
 start();

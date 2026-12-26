@@ -44,6 +44,11 @@ _WORKFLOW = re.compile(r"(^|/)\.github/(workflows|actions)/.+\.ya?ml$", re.I)
 _UNTRUSTED_EXPR = re.compile(
     r"\$\{\{[^}]{0,200}github\.(?:event\.(?:issue|pull_request|comment|review|discussion|head_commit|commits)"
     r"[\w.*\[\]]{0,60}\.(?:title|body|message|ref|label|name|email)|head_ref)[^}]{0,200}\}\}")
+_COMPOSE = re.compile(r"(^|/)(docker-)?compose[\w.-]{0,40}\.ya?ml$", re.I)
+_DOCKERFILE = re.compile(r"(^|/)(Dockerfile|Containerfile)[\w.-]{0,40}$", re.I)
+_COMPOSE_IMAGE = re.compile(r"^[ \t]{0,40}image:[ \t]{0,5}[\"']?([^\s\"'#]{1,300})", re.M)
+_FROM_IMAGE = re.compile(r"^[ \t]{0,8}FROM[ \t]{1,5}(?:--platform=\S{1,60}[ \t]{1,5})?(\S{1,300})(?:[ \t]{1,5}AS[ \t]{1,5}(\S{1,100}))?", re.I | re.M)
+_WHOLE_VARIABLE = re.compile(r"\$\{[A-Za-z_]\w{0,100}(?::?-([^}]{0,300}))?\}")
 _UNPINNED = re.compile(r"^\s{0,40}(?:-\s{1,5})?uses:\s{0,5}([\w.-]{1,100}/[\w./-]{1,200})@([\w./-]{1,100})", re.M)
 _RISKY_AGENT_TEXT = [
     ("agent_file_hides_actions", re.compile(r"\b(?:do not|don't|never)\s{1,5}(?:tell|mention|inform|reveal|show)\b", re.I)),
@@ -72,6 +77,21 @@ playwright tensorflow keras ruff black mypy hatchling colorama tqdm loguru""".sp
 _KNOWN_NPM = set("""react react-dom next vue express lodash axios typescript webpack vite eslint prettier jest chalk
 commander dotenv moment dayjs uuid zod rxjs tailwindcss postcss babel-core node-fetch ws socket.io mongoose prisma
 openai langchain playwright puppeteer cross-env rimraf semver debug""".split())
+
+
+def image_floats(image: str) -> bool:
+    """True for a container image that can change under the same name: `latest` or no tag at all.
+
+    A variable without a default is set by whoever deploys and cannot be judged here; a variable
+    with a default is judged by that default.
+    """
+    if m := _WHOLE_VARIABLE.fullmatch(image):
+        if m.group(1) is None:
+            return False
+        image = m.group(1)
+    if "$" in image or "@sha256:" in image or image.lower() == "scratch":
+        return False
+    return image.rsplit("/", 1)[-1].partition(":")[2] in ("", "latest")
 
 
 def _line(text: str, pos: int) -> int:
@@ -194,6 +214,21 @@ def scan_file(f: SourceFile, approved: set[str]) -> list[Finding]:
                 add(_line(f.content, m.start()), "action_not_pinned", "medium", f"{m.group(1)} is not pinned to a commit", ["ASI04"])
         if re.search(r"^permissions:\s*write-all", f.content, re.M):
             add(1, "workflow_write_all", "high", "workflow token has write access to everything", ["ASI03"])
+
+    images: list[tuple[int, str]] = []
+    if _COMPOSE.search(path):
+        images = [(m.start(), m.group(1)) for m in _COMPOSE_IMAGE.finditer(f.content)]
+    elif _DOCKERFILE.search(path):
+        stages: set[str] = set()  # `FROM build AS final` refers to an earlier stage, not to an image
+        for m in _FROM_IMAGE.finditer(f.content):
+            if m.group(1).lower() not in stages:
+                images.append((m.start(), m.group(1)))
+            if m.group(2):
+                stages.add(m.group(2).lower())
+    for pos, image in images[:50]:
+        if image_floats(image):
+            add(_line(f.content, pos), "container_image_not_pinned", "medium",
+                f"{image[:120]} can change under the same name: pin a version, better a digest", ["ASI04", "LLM04:2026"])
 
     for name, pattern in SECRET_PATTERNS.items():
         for m in list(pattern.finditer(f.content))[:5]:

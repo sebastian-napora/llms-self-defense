@@ -12,7 +12,10 @@
 # --gpu-memory-utilization is then only the free-memory check at startup.
 
 x-vllm: &vllm
-  image: ${VLLM_IMAGE:-vllm/vllm-openai:latest}
+  # No default on purpose: `latest` would let the image that runs every guard change unnoticed.
+  # Set VLLM_IMAGE in deploy/.env to a version you tested, better to a digest
+  # (vllm/vllm-openai@sha256:...). `docker compose config` fails with this message until you do.
+  image: "${VLLM_IMAGE:?set VLLM_IMAGE in deploy/.env to a pinned version or digest of vllm/vllm-openai}"
   # Explicit entrypoint: works with the official image and with NGC-based builds.
   entrypoint: ["vllm", "serve"]
   restart: unless-stopped

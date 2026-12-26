@@ -44,6 +44,20 @@ def guarded(tool, arguments):
 - **Tool pinning.** The full tool definition is hashed. A changed definition disables the tool.
 - **Containment.** Loops and budget overruns are refused. Three violations quarantine the agent. The
   kill switch stops all agents.
+- **One budget per task.** A session and every session delegated from it (pass `parent`) share the
+  step and rate budget in `swarm.tree`, and a tree has a size and a depth limit. Spawning helpers
+  does not buy more calls. `swarm.max_calls_per_minute` limits all agents together.
+- **Pieces.** Each text sent to `…/content` or `…/message` is also checked together with the last few
+  of the same session. Arguments of external tools are compared with the session tree's canaries and
+  with secrets it has read: a value that leaves in fragments across several calls, or through a
+  helper, is refused.
+- **Approvals expire.** An approval that the agent does not use within `swarm.approval_ttl_s` is void.
+- **Canary tokens.** Besides the canary each session gets, the tokens configured under
+  `tier0_precheck.canary_tokens` are refused in an agent's output, its messages and the arguments
+  of its external tools, and a tool result that contains one is withheld.
+
+A tool result that is a file goes to the same endpoint: `{"media": "data:application/pdf;base64,…",
+"origin": "fetch"}`. The answer carries the extracted text, wrapped as data, or `deny`.
 
 ## Limits
 
@@ -53,3 +67,8 @@ def guarded(tool, arguments):
   as untrusted. That is safe but asks humans more often.
 - An attack that only changes the agent's text answer, without any tool call, is caught by the
   content guards or not at all.
+- The checks for pieces keep the recent texts and the secrets in memory, never in the database. They
+  start empty after a restart. A secret that leaves encoded (base64, a cipher) or in pieces shorter
+  than 5 characters is not recognised.
+- When `swarm.max_calls_per_minute` is reached, every agent is refused until the rate falls. Treat the
+  answer as "retry later", not as a violation.
