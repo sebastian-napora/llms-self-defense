@@ -1,0 +1,84 @@
+name: CI Hardened (Tests + Supply-Chain Pin Audit)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  pin-audit:
+    name: Anti-UNC6780 Pinning Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Same pins as ci.yml. Before changing one, check that the commit is a release tag of the
+      # action's own repository: GitHub also resolves commits that exist only in a fork.
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Enforce full 40-char SHA pinning on GitHub Actions and Docker images
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          errors = []
+          action_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+          sha40_re = re.compile(r"@[0-9a-f]{40}$")
+          docker_img_re = re.compile(r"^\s*(?:FROM|image:)\s+([^\s#]+)", re.IGNORECASE)
+          digest_re = re.compile(r"@sha256:[0-9a-f]{64}$")
+
+          for wf in pathlib.Path(".github/workflows").glob("*.y*ml"):
+              for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):
+                  m = action_re.match(line)
+                  if m:
+                      ref = m.group(1).strip("'\"")
+                      if ref.startswith("./"):
+                          continue
+                      if not sha40_re.search(ref):
+                          errors.append(f"{wf}:{lineno} unpinned GitHub Action: {ref}")
+
+          deploy_dir = pathlib.Path("deploy")
+          if deploy_dir.exists():
+              for f in list(deploy_dir.rglob("Dockerfile*")) + list(deploy_dir.rglob("*compose*.y*ml")):
+                  for lineno, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+                      m = docker_img_re.match(line)
+                      if m:
+                          img = m.group(1).strip("'\"")
+                          if img.startswith("$") or img.lower() == "scratch":
+                              continue
+                          if not digest_re.search(img):
+                              errors.append(f"{f}:{lineno} mutable container image (pin @sha256:...): {img}")
+
+          if errors:
+              print("Supply-chain pinning audit FAILED:")
+              for err in errors:
+                  print("  -", err)
+              sys.exit(1)
+          print("Supply-chain pinning audit PASSED.")
+          PY
+
+  unit-tests:
+    name: Unit Tests (No GPU Required)
+    needs: pin-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+
+      - name: Run pytest
+        run: uv run --locked --extra classifiers pytest
