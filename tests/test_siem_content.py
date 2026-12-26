@@ -41,9 +41,12 @@ gates:
   rescan: {guards: [heuristics]}
 router: {default_backend: general}
 backends: {general: general}
+lab: {schedule: {enabled: false, runs: [{target: guards, limit: 40}]}}
+tier0_precheck: {enabled: true, canary_tokens: [CANARY-SIEM-TEST-41c7]}
 swarm:
   token_secret_path: agent-secret
-  agents: {bot: {tools: [fetch, crm, mail]}}
+  max_calls_per_minute: 6
+  agents: {bot: {tools: [fetch, crm, mail]}, other: {tools: [fetch]}}
   tools:
     fetch: {effects: [reads_untrusted]}
     crm: {effects: [reads_sensitive]}
@@ -54,7 +57,8 @@ swarm:
 @pytest.fixture(scope="module")
 def exported(tmp_path_factory) -> list[dict]:
     """OCSF records for one of everything: allowed and blocked requests, an agent that needs approval
-    and is then quarantined, tool pinning, the kill switch, a failed code scan, a rejected key."""
+    and is then quarantined, tool pinning, the agents' common call limit, the kill switch, a failed
+    code scan, a rejected key, a canary token, a defence regression and a damaged event log."""
     client, analyst = {"X-API-Key": "c" * 24, "X-End-User": "eve"}, {"X-API-Key": "a" * 24}
     with pytest.MonkeyPatch.context() as patch:
         patch.chdir(tmp_path_factory.mktemp("siem"))
@@ -77,12 +81,25 @@ def exported(tmp_path_factory) -> list[dict]:
                      headers=agent)
             for i in range(3):  # a tool the agent was never given: three violations quarantine it
                 api.post(f"{session}/tool-call", json={"tool": "shell", "arguments": {"i": i}}, headers=agent)
+            other = {"X-Agent-Token": api.post("/v1/soc/agents/other/token", headers=analyst).json()["token"]}
+            second = api.post("/v1/agents/sessions", json={"goal": "Read the page"}, headers=other).json()["session"]
+            for _ in range(2):  # calls six and seven of all agents together: the seventh is over the limit
+                api.post(f"/v1/agents/sessions/{second}/tool-call", json={"tool": "fetch"}, headers=other)
             api.post("/v1/soc/killswitch", json={"on": True, "reason": "exercise"}, headers=analyst)
             api.post("/v1/soc/killswitch", json={"on": False, "reason": "exercise over"}, headers=analyst)
             api.post("/v1/code/scan", json={"label": "demo", "files": [{"path": "a.env", "content": "KEY=" + "ghp_" + "a" * 36}]},
                      headers=client)
             api.post("/v1/guard/check", json={"text": "x"}, headers={"X-API-Key": "wrong"})
-            return [to_ocsf(e) for e in built.store.query("SELECT * FROM events ORDER BY seq")]
+            api.post("/v1/guard/check", json={"text": "What does CANARY-SIEM-TEST-41c7 mean?"}, headers=client)
+            # Two scheduled attack runs, the second with a guard that no longer flags anything.
+            guard = built.pipeline.ingress_gate.guards[0]
+            api.portal.call(built.scheduler.run_once, "first run")
+            guard.threshold = 1.1
+            api.portal.call(built.scheduler.run_once, "policy changed")
+            guard.threshold = 0.8
+            built.store.execute("DELETE FROM events WHERE title = 'Token rotated for bot'")
+            assert built.soc.verify_chain()["ok"] is False
+            return [to_ocsf(e) for e in built.store.query("SELECT * FROM events WHERE origin = 'live' ORDER BY seq")]
 
 
 def flatten(record: dict, prefix: str = "") -> dict[str, str | None]:
@@ -90,8 +107,8 @@ def flatten(record: dict, prefix: str = "") -> dict[str, str | None]:
     for key, value in record.items():
         if isinstance(value, dict):
             out |= flatten(value, f"{prefix}{key}.")
-        else:
-            out[prefix + key] = json.dumps(value) if isinstance(value, list) else None if value is None else str(value)
+        else:  # lists, numbers and booleans as their JSON text: ["agent"], 3, true
+            out[prefix + key] = value if isinstance(value, str) or value is None else json.dumps(value)
     return out
 
 
@@ -120,7 +137,7 @@ def test_every_field_the_rules_use_is_exported(exported):
 
 def test_rules_fire_on_the_events_they_are_for(exported):
     assert len(titles("100500", exported)) == len({r["finding_info"]["title"] for r in exported})
-    assert titles("100512", exported) == {"Kill switch ON: all agents stopped"}
+    assert titles("100512", exported) == {"Kill switch ON: all agents stopped", "Check blocked", "Event log was modified"}
     blocked = {r["finding_info"]["title"] for r in exported if r["unmapped"]["outcome"] in ("blocked", "contained")}
     assert titles("100520", exported) == blocked and "Check blocked" in blocked and "Rejected client key" in blocked
     assert titles("100530", exported) == {"Agent bot quarantined", "Kill switch ON: all agents stopped"}  # not "Kill switch off"
@@ -128,6 +145,13 @@ def test_rules_fire_on_the_events_they_are_for(exported):
     assert titles("100532", exported) == {"Approval needed: bot wants mail"}
     assert titles("100533", exported) == {"Approval needed: bot wants mail"}
     assert titles("100540", exported) == {"Code scan failed: demo"}
+    (regression,) = titles("100550", exported)
+    assert regression.startswith("Defence got weaker: detection fell from")
+    assert titles("100551", exported) == {"Call rate limit for all agents exceeded"}
+    assert titles("100552", exported) == {"Event log was modified"}
+    canary = [r for r in exported if fires("100553", r)]
+    assert [r["finding_info"]["title"] for r in canary] == ["Check blocked"] and canary[0]["unmapped"]["actor"] == "client/eve"
+    assert "CANARY-SIEM-TEST" not in json.dumps(exported)  # the token itself never reaches the SIEM
 
 
 def test_severity_rules_cover_medium_to_critical(exported):
@@ -171,4 +195,4 @@ def test_sentinel_queries_use_exported_columns(exported):
     assert {"severity_id", "action_id", "message"} <= known
     # OCSF objects the gateway does not fill; a query on them returns nothing without an error.
     assert not re.search(r"\b(?:actor|src_endpoint|attacks)\b[.\s]", code)
-    assert code.count("LLMSelfDefense_OCSF_CL") == 4
+    assert code.count("LLMSelfDefense_OCSF_CL") == 5

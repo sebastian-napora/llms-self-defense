@@ -9,13 +9,14 @@
                          supply_chain, sdlc, auth, ...
     unmapped.actor       client key and end user ("app/eve"), agent name, analyst, or "ip:..."
     unmapped.outcome     allowed, blocked, contained, released, approval, ok, error
-    unmapped.data        details of the event, for example unmapped.data.reasons
+    unmapped.data        details of the event, for example unmapped.data.reasons, or
+                         unmapped.data.canary = true when a canary token was seen
   tests/test_siem_content.py checks every rule here against events produced by the
   gateway, so a change to the export shows up as a failing test.
 
   Not run through wazuh-logtest. Check there how your Wazuh version presents JSON
-  arrays (finding_info.types, unmapped.data.reasons) and which of two matching
-  sibling rules it reports.
+  arrays (finding_info.types, unmapped.data.reasons) and booleans
+  (unmapped.data.canary), and which of two matching sibling rules it reports.
 -->
 <group name="llms_self_defense,ai_security,ocsf,">
 
@@ -114,6 +115,38 @@
     <field name="unmapped.outcome">^blocked$</field>
     <description>llms-self-defense: Coding-agent scanner flagged $(finding_info.title)</description>
     <group>supply_chain,secret_leak,</group>
+  </rule>
+
+  <!-- A scheduled attack run did worse than the one before, or an agent scenario got through -->
+  <rule id="100550" level="12">
+    <if_sid>100500,100501</if_sid>
+    <field name="finding_info.types">regression</field>
+    <description>llms-self-defense: $(finding_info.title)</description>
+    <group>defence_regression,</group>
+  </rule>
+
+  <!-- The call limit for all agents together was hit -->
+  <rule id="100551" level="12">
+    <if_sid>100500,100501</if_sid>
+    <field name="finding_info.types">swarm</field>
+    <description>llms-self-defense: Agent swarm limit: $(finding_info.title)</description>
+    <group>agent_swarm,owasp_agentic,</group>
+  </rule>
+
+  <!-- The event log was edited or shortened, or its anchor file was changed or removed -->
+  <rule id="100552" level="14">
+    <if_sid>100500,100501</if_sid>
+    <field name="finding_info.types">integrity</field>
+    <description>llms-self-defense: Event log integrity: $(finding_info.title)</description>
+    <group>log_integrity,</group>
+  </rule>
+
+  <!-- A canary token came back in a request, a tool result, an answer or an agent's arguments -->
+  <rule id="100553" level="14">
+    <if_sid>100500,100501</if_sid>
+    <field name="unmapped.data.canary">^true$</field>
+    <description>llms-self-defense: Canary token seen ($(finding_info.title)) from $(unmapped.actor)</description>
+    <group>canary_tripwire,</group>
   </rule>
 
 </group>

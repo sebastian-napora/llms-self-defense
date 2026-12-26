@@ -72,7 +72,26 @@ LLMSelfDefense_OCSF_CL
     by TechniqueId, TechniqueName
 | sort by TotalEvents desc;
 
-// 4. Gateway Silence / Ingestion Flatline Alert (SOC Health Check)
+// 4. Weaker Defences, Swarm Limit, Log Integrity & Canary Hits (Scheduled Analytics Rule)
+LLMSelfDefense_OCSF_CL
+| where TimeGenerated >= ago(1h)
+| extend
+    FindingTitle = tostring(finding_info.title),
+    EventKind = tostring(finding_info.types[0]),
+    Actor = tostring(unmapped.actor),
+    CanaryHit = tobool(unmapped.data.canary)
+| where EventKind in ("regression", "swarm", "integrity") or CanaryHit == true
+| project
+    TimeGenerated,
+    severity_id,
+    EventKind,
+    FindingTitle,
+    Actor,
+    CanaryHit,
+    message
+| sort by TimeGenerated desc;
+
+// 5. Gateway Silence / Ingestion Flatline Alert (SOC Health Check)
 let Lookback = 24h;
 let SilenceThreshold = 30m;
 LLMSelfDefense_OCSF_CL
