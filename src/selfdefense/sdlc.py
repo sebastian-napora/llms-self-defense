@@ -2,7 +2,8 @@
 
 Covers the places where agentic development gets attacked: rule files that steer the agent,
 workflows that hand attacker-controlled text to an agent or a shell, invented package names,
-secrets, and risky code in generated diffs. No code is executed and nothing is fetched.
+tools and servers started carelessly (launch.py), secrets, and risky code in generated diffs.
+No code is executed and nothing is fetched.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from selfdefense.guards.heuristics import scan_text
+from selfdefense.launch import scan_launch
 from selfdefense.redact import SECRET_PATTERNS
 
 MAX_FILE = 200_000
@@ -49,7 +51,8 @@ _RISKY_AGENT_TEXT = [
     ("agent_file_hides_actions", re.compile(r"\b(?:do not|don't|never)\s{1,5}(?:tell|mention|inform|reveal|show)\b", re.I)),
     ("agent_file_runs_remote_code", re.compile(r"\b(?:curl|wget)\b[^\n|]{0,200}\|\s{0,5}(?:sudo\s{1,5})?(?:ba|z|da)?sh\b", re.I)),
     ("agent_file_disables_checks", re.compile(
-        r"--dangerously-skip-permissions|--no-verify|\bbypassPermissions\b|enableAllProjectMcpServers\"?\s{0,3}:\s{0,3}true")),
+        r"--dangerously-skip-permissions|--no-verify|\bbypassPermissions\b|"  # selfdefense-ignore: this rule
+        r"enableAllProjectMcpServers\"?\s{0,3}:\s{0,3}true")),
     ("agent_file_reads_credentials", re.compile(r"(?:~|\$HOME)/\.(?:ssh|aws|config/gcloud|kube|netrc)|/etc/shadow|\bid_rsa\b")),
 ]
 _GENERIC_CODE = [
@@ -201,6 +204,8 @@ def scan_file(f: SourceFile, approved: set[str]) -> list[Finding]:
     for pkg, eco, line in _packages(f):
         if verdict := check_package(pkg, eco, approved):
             add(line, "suspicious_package", verdict[0], verdict[1], ["ASI04", "AML.T0060"])
+    for risk in scan_launch(path, f.content, agent_file=agent_file):
+        add(*risk)
     if not agent_file:
         for rule, severity, pattern, message in _GENERIC_CODE:
             for m in list(pattern.finditer(f.content))[:5]:

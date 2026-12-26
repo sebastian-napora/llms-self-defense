@@ -77,7 +77,9 @@ curl -s localhost:8800/v1/guard/check -H "X-API-Key: $KEY" -H 'content-type: app
 
 Clients learn only the decision. Scores and reasons would help an attacker, so only analysts see them.
 
-In CI, `selfdefense-scan .` checks a repository and `selfdefense-redteam --min-detection 0.85` tests a
+In CI, `selfdefense-scan .` checks a repository. It fails on high and critical findings; medium ones,
+such as MCP servers in no fixed version, servers open to the whole network or agents started without
+permission prompts, are listed for review. `selfdefense-redteam --min-detection 0.85` tests a
 running gateway.
 
 ## Configuration

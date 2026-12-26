@@ -11,21 +11,20 @@ flowchart TB
   subgraph P1["1. Parallel ingress verification (early exit)"]
     IN[User message] --> H[Heuristics<br/>unicode tags, base64, exfil links]
     IN --> PG[Llama Prompt Guard 2 86M]
-    IN --> DEB[DeBERTa-v3 prompt injection]
+    IN --> PIG[Prompt-injection-guard-small]
     IN --> Q3G[Qwen3Guard-Gen 4B]
-    IN --> LG4[Llama Guard 4 12B]
     IN --> SH[Shieldstral 1.0 3B]
     IN --> GJ[Granite Guardian: jailbreak]
-    H & PG & DEB & Q3G & LG4 & SH & GJ --> VETO{Gate<br/>strict veto / weighted}
+    H & PG & PIG & Q3G & SH & GJ --> VETO{Gate<br/>weighted, some guards veto}
     VETO -- threat --> STOP[BLOCK]
   end
 
   subgraph P2["2. Dual-LLM boundary"]
-    DOC[Documents, logs, screenshots] --> DG{Document gate<br/>strict veto}
+    DOC[Documents, logs, screenshots] --> DG{Document gate<br/>weighted, some guards veto}
     DG -- flagged --> DROP[drop content]
     DG -- clean --> QP[Quarantined parser VLM<br/>no tools, JSON schema only]
     QP --> VAL[Pydantic validation<br/>IOC regexes, length caps]
-    VAL --> RS{Re-scan free text}
+    VAL --> RS{Re-scan free text<br/>strict veto}
     RS -- flagged --> DROP
   end
 
@@ -33,7 +32,7 @@ flowchart TB
     VETO -- clean --> RT{Rule-based router}
     RS -- validated artifact --> RT
     RT --> FS[Foundation-Sec-8B-Reasoning<br/>SOC triage, CVE/CWE]
-    RT --> PR[Llama-Primus-Reasoning<br/>deep analysis]
+    RT --> PR[Llama-Primus-Reasoning<br/>deep analysis<br/>default: Foundation-Sec]
     RT --> GEN[General / long-context LLM]
   end
 
@@ -54,11 +53,12 @@ flowchart TB
 decided, still-running guards are cancelled.
 
 **Two gate modes.**
-- `strict_veto`: any flag blocks. Used for untrusted documents and the re-scan step.
+- `strict_veto`: any flag blocks. Used for the re-scan step.
 - `weighted`: blocks when `min_agreeing` guards agree, when a `veto` guard flags, or when the
   weighted mean score crosses `block_threshold`. Used for direct user input, where many independent
-  guards would otherwise compound false positives. High-precision guards (Llama Guard 4,
-  Qwen3Guard Unsafe, heuristics ≥ 0.8) are marked `veto`.
+  guards would otherwise compound false positives, and for untrusted documents, so that ordinary
+  phishing mails can still be analysed. High-precision guards (Qwen3Guard Unsafe, heuristics ≥ 0.8,
+  Shieldstral ≥ 0.85, text found in images) are marked `veto`.
 
 **Fail closed.** A guard that errors or times out counts as a flag (`fail_closed: true`), so an
 attacker cannot bypass a guard by crashing or overloading it.
@@ -107,6 +107,9 @@ for that). Correlation rules turn events into alerts. Export uses OCSF 1.10 Dete
 gateway, or vLLM behind it, fetch arbitrary addresses (SSRF).
 
 ## Guard roles
+
+Defined in `config/gateway.yaml` but in no gate by default: DeBERTa, Llama Guard 4, both ShieldGemma
+versions and the 22M Prompt Guard. They check nothing until they are added to one.
 
 | Guard | Where | What it catches |
 |---|---|---|
