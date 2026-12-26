@@ -7,7 +7,7 @@ dist/
 *.egg-info/
 
 # runtime state: audit trail, approval queue
-data/
+/data/
 
 # secrets
 .env
