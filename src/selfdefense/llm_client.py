@@ -43,6 +43,14 @@ class LLMClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def transcribe(self, audio: bytes, filename: str = "audio.wav") -> str:
+        """Speech to text on an OpenAI-compatible server (POST /audio/transcriptions)."""
+        resp = await self._http.post(f"{self.base_url}/audio/transcriptions", headers=self._headers,
+                                     data={"model": self.model, "response_format": "json"},
+                                     files={"file": (filename, audio, "audio/wav")})
+        resp.raise_for_status()
+        return str(resp.json().get("text") or "")
+
     async def health(self) -> bool:
         try:
             resp = await self._http.get(f"{self.base_url}/models", headers=self._headers, timeout=3.0)

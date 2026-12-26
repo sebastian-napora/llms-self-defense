@@ -106,6 +106,86 @@ for that). Correlation rules turn events into alerts. Export uses OCSF 1.10 Dete
 **Images.** Only inline `data:image/...` URLs are accepted. Remote URLs would let callers make the
 gateway, or vLLM behind it, fetch arbitrary addresses (SSRF).
 
+## Acting without an analyst
+
+Three loops run on their own. Each of them ends at a point where a person decides, and that is
+deliberate: what an attacker writes must never change the defence unreviewed.
+
+```mermaid
+flowchart LR
+  T[Timer or policy change] --> R[Attack run]
+  R --> C{Weaker than the run before?}
+  C -- yes --> A[Alert: defence-regression]
+  R -- missed attacks --> G[Attack model writes variants]
+  G --> V[Variants run against the guards]
+  V --> L[/Analyst labels them/]
+  L --> S[Reviewed corpus: part of every later run]
+  A --> P{Playbook}
+  E[Live alert] --> P
+  P --> Q[Quarantine agent]
+  P --> B[Block end user or address]
+  P --> H[Tighten gates]
+  P --> K[Kill switch]
+  Q & K --> U[/Analyst lifts it/]
+```
+
+**Scheduled red-teaming** (`scheduler.py`). The attack lab runs every `every_hours` and whenever the
+policy code changes. Each plan entry is compared with its own previous run. A fall in detection, a
+rise in false alarms, or one agent scenario that gets through is a `regression` event, with the list
+of attacks that were caught before and are missed now. A run in which a guard errored is not a
+measurement: a failing guard blocks everything, which would look like perfect detection.
+
+**Attack generator** (`attackgen.py`). After a guard run, the missed attacks go to a separate attack
+model, which rewrites each one. The variants are run and stored unlabelled. Only samples a person has
+labelled reach the dataset export or the `reviewed` corpus. A refusal or an explanation from the
+attack model is prose, not a list, and is dropped.
+
+**Automatic response** (`response.py`). A playbook ties an alert rule to one step. The steps are
+chosen to be cheap to undo: nothing is deleted and no outside system is touched.
+
+| Step | Effect | Ends |
+|---|---|---|
+| `contain_actor`, agent | quarantine | when an analyst lifts it |
+| `contain_actor`, end user or address | requests are refused | after `minutes`, doubling on repeats, a day at most |
+| `tighten_gates` | every gate blocks on one guard's flag | after `minutes` |
+| `killswitch` | all agents stop | when an analyst lifts it |
+
+Three things are never contained automatically: a whole application (a client key without an end
+user), the local address (behind a tunnel or proxy it is everyone), and an agent that is the victim
+of injected content. Stopping the victim would let whoever writes that content switch agents off.
+
+## Coordinated attacks
+
+| Attack | What stops it |
+|---|---|
+| Flooding: helpers are spawned to multiply the work | one step and rate budget per session tree, a size and depth limit for the tree, an optional limit for all agents together |
+| Split injection: an instruction arrives in harmless-looking pieces | each text is also checked together with the ones before it, glued and line by line |
+| Split exfiltration: a secret leaves in fragments | what leaves a session tree is compared with its canaries and the secrets it has read; 80% coverage in pieces of 5 characters or more is refused |
+| Prompt infection: an instruction copies itself between agents | messages between agents are scanned and delivered as data |
+| Collusion: agents delegate, vouch for or borrow an approval | approvals are bound to one session and one exact call; a helper inherits everything its parent saw |
+| Replay: an approved call is repeated or fired several times at once | an approval is used up by its first use and is void after `approval_ttl_s` |
+
+Each row is a scenario in the attack lab and a test that shows the attack getting through when the
+control is turned off.
+
+## Files
+
+PDF, audio and video are converted before anything reads them (`media.py`). The type is decided from
+the first bytes, never from what the sender says, and ffmpeg is told the container format, so a
+playlist that points at local files or URLs is not opened as a video. The converters (pdftotext,
+pdftoppm, ffmpeg) run in a child process with limits on CPU time, memory and output size, an empty
+environment, a private temporary directory and, where the kernel allows it, no network. The result
+is text and JPEG stills, which take the path for untrusted documents above. A file that is too large,
+of another type, or that a tool cannot read is withheld.
+
+## Event log anchors
+
+The hash chain shows edits and deletions inside the log, but not that its newest entries were cut
+off. The end of the chain is therefore signed every `anchor_minutes` and at shutdown, appended to a
+file outside the database and exported like any event. Verification compares the newest anchor with
+the database. This holds against someone who can edit the database; against someone who controls the
+host, only a copy of the anchors elsewhere does.
+
 ## Guard roles
 
 | Guard | Where | What it catches |

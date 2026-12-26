@@ -16,6 +16,11 @@ limits:
 soc:
   db_path: data/soc.sqlite
   retention_days: 90
+  # The end of the event log is signed at intervals and written to this file, outside the database,
+  # so that cutting off its newest entries is noticed. Empty = data/soc.anchors.jsonl. Point it at
+  # storage this host cannot rewrite, or rely on the SIEM copy: anchors are exported like events.
+  anchor_path: ${SOC_ANCHOR_PATH:-}
+  anchor_minutes: 15
   siem:                      # OCSF 1.10 events; leave empty to keep them local
     jsonl_path: ${SIEM_JSONL:-}
     http_url: ${SIEM_URL:-}
@@ -70,6 +75,12 @@ endpoints:
     model: ${GENERAL_LLM_MODEL:-Qwen/Qwen3-VL-8B-Instruct-FP8}
     api_key_env: GENERAL_LLM_API_KEY
     timeout_s: 300
+  # Attack model of the attack lab (compose profile "redteam"). It runs on demand: when it is
+  # down, no variants are written and nothing else is affected.
+  attacker:
+    base_url: ${ATTACKER_URL:-http://127.0.0.1:8301/v1}
+    model: ${ATTACKER_MODEL:-WhiteRabbitNeo/WhiteRabbitNeo-2.5-Qwen-2.5-Coder-7B}
+    timeout_s: 120
 
 # Guard definitions. Common options: weight, threshold, veto, timeout_s, sources.
 guards:
@@ -337,11 +348,81 @@ sdlc:
   # Packages coding agents may add without review. Empty = only typosquats are reported.
   approved_packages: []
 
+# Attack lab without an analyst: runs on a timer and after every policy change, compared with the
+# run before. A weaker result raises the alert "defence-regression". See redteam/README.md.
+lab:
+  schedule:
+    enabled: true
+    every_hours: 24
+    on_policy_change: true
+    runs:
+      - {target: agent}
+      - {target: guards, mutators: [none, zero_width, homoglyph, base64], limit: 300}
+      - {target: guards, corpus: reviewed}    # everything analysts have labelled; skipped while empty
+    max_detection_drop: 0.05                  # 5 points less than the run before is a regression
+    max_false_alarm_rise: 0.05
+    min_detection: 0.0
+    generate_variants: true
+  # After a guard run the attack model rewrites the attacks that were missed. The variants are run
+  # and then wait in the dataset for a person to label them. Empty endpoint = off.
+  generate:
+    endpoint: attacker
+    per_attack: 3
+    max_attacks: 20
+
+# What the gateway does on its own when an alert rule fires. Rule ids are listed in the dashboard.
+#   contain_actor  agent: quarantine. End user or network address: refused for `minutes`,
+#                  twice as long each time it happens again, a day at most.
+#   tighten_gates  for `minutes` one guard's flag blocks, also in the weighted gates.
+#                  Expect more false alarms while it lasts.
+#   killswitch     all agents stop.
+# Quarantine and the kill switch stay until an analyst lifts them. minutes: 0 = until lifted.
+response:
+  enabled: true
+  block_whole_clients: false   # a key without X-End-User is a whole application: never blocked automatically
+  playbooks:
+    - {rule: repeat-attacker,    action: contain_actor, minutes: 15}
+    - {rule: technique-probing,  action: contain_actor, minutes: 60}
+    - {rule: technique-probing,  action: tighten_gates, minutes: 30}
+    - {rule: defence-regression, action: tighten_gates, minutes: 240}
+    - {rule: swarm-outbreak,     action: killswitch}
+
+# PDF, audio and video. Files are converted to text and stills by pdftotext, pdftoppm and ffmpeg in
+# a child process with limits; the result takes the normal path for untrusted content.
+media:
+  enabled: true
+  # Files travel as base64 inside the request: a third larger, and counted against limits.max_body_mb.
+  max_pdf_mb: 20
+  max_audio_mb: 25
+  max_video_mb: 25
+  max_pages: 20
+  page_images: 3
+  max_seconds: 600
+  frames: 4
+  timeout_s: 60
+  memory_mb: 4096
+  network: auto                # auto | isolated (refuse files if converters cannot be cut off) | shared
+  transcriber: ""              # endpoint of an OpenAI-compatible transcription server; empty = audio is refused
+
 # Agents allowed to run, and what each may do. The agent framework calls /v1/agents/* before every
 # tool call; see docs/agents.md. These two are examples: replace them with your own.
 swarm:
   alignment_guard: goal_alignment
   max_repeats: 3
+  approval_ttl_s: 3600         # an approval that the agent does not use within an hour is void
+  max_calls_per_minute: 0      # tool calls of all agents together; 0 = no limit
+  # One budget for a session and every session delegated from it, so that spawning helpers does
+  # not multiply what a task may do.
+  tree:
+    max_steps: 300
+    max_calls_per_minute: 90
+    max_sessions: 20
+    max_depth: 4
+  # Texts entering one session are also checked together with the ones before them, so an
+  # instruction cannot arrive in harmless-looking pieces. chunks: 0 turns this off.
+  window:
+    chunks: 4
+    chars: 6000
   agents:
     researcher:
       role: Looks things up and reports

@@ -9,6 +9,22 @@ audit:
 soc:
   db_path: data/soc.sqlite
 
+# Scheduled attack runs and automatic response, as in gateway.yaml but without an attack model.
+lab:
+  schedule:
+    enabled: true
+    runs:
+      - {target: agent}
+      - {target: guards, mutators: [none, zero_width, homoglyph, base64]}
+
+response:
+  enabled: true
+  playbooks:
+    - {rule: repeat-attacker,    action: contain_actor, minutes: 15}
+    - {rule: technique-probing,  action: tighten_gates, minutes: 30}
+    - {rule: defence-regression, action: tighten_gates, minutes: 240}
+    - {rule: swarm-outbreak,     action: killswitch}
+
 hitl:
   db_path: data/hitl.sqlite
 

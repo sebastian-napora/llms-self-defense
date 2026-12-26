@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from selfdefense import __version__
 from selfdefense.agents import AgentGuard, SwarmCfg
+from selfdefense.attackgen import AttackGenerator, GenerateCfg
 from selfdefense.attacklab import AttackLab
 from selfdefense.audit import AuditLog
 from selfdefense.gate import Gate, GateMode
@@ -29,11 +30,14 @@ from selfdefense.guards.base import Guard
 from selfdefense.guards.heuristics import ExfiltrationGuard, HeuristicGuard
 from selfdefense.hitl import ActionExecutor, ApprovalQueue
 from selfdefense.llm_client import LLMClient
+from selfdefense.media import MediaCfg, MediaConverter
 from selfdefense.output_guard import OutputVerifier
 from selfdefense.pipeline import Pipeline
 from selfdefense.quarantine import QuarantinedParser
+from selfdefense.response import Blocklist, Posture, Responder, ResponseCfg
 from selfdefense.router import Route, Router
-from selfdefense.soc import SiemExporter, Soc, SocCfg
+from selfdefense.scheduler import RedTeamScheduler, ScheduleCfg
+from selfdefense.soc import RULES, SiemExporter, Soc, SocCfg
 from selfdefense.store import Store
 from selfdefense.tools import ToolAllowlist, ToolSpec
 from selfdefense.types import Source
@@ -133,6 +137,8 @@ class AgentGuardCfg(SwarmCfg):
 class LabCfg(BaseModel):
     corpora_dir: str | None = "data/corpora"
     concurrency: int = 3
+    schedule: ScheduleCfg = ScheduleCfg()
+    generate: GenerateCfg = GenerateCfg()
 
 
 class SdlcCfg(BaseModel):
@@ -145,6 +151,8 @@ class Config(BaseModel):
     swarm: AgentGuardCfg = AgentGuardCfg()
     sdlc: SdlcCfg = SdlcCfg()
     lab: LabCfg = LabCfg()
+    response: ResponseCfg = ResponseCfg()
+    media: MediaCfg = MediaCfg()
     auth: AuthCfg = AuthCfg()
     audit: AuditCfg = AuditCfg()
     hitl: HitlCfg = HitlCfg()
@@ -167,7 +175,7 @@ def load_config(path: str | Path) -> Config:
 
 def fingerprint(cfg: Config) -> str:
     """Identifies the policy a run was measured with. Endpoint addresses do not matter, models do."""
-    policy = cfg.model_dump(mode="json", include={"guards", "gates", "quarantine", "output", "tools", "swarm"})
+    policy = cfg.model_dump(mode="json", include={"guards", "gates", "quarantine", "output", "tools", "swarm", "media"})
     policy["version"] = __version__
     policy["models"] = {k: e.model for k, e in cfg.endpoints.items()}
     return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()[:12]
@@ -234,6 +242,9 @@ class Built:
     cfg: Config
     readiness: Callable[[], Awaitable[dict[str, bool]]]
     aclose: Callable[[], Awaitable[None]]
+    scheduler: RedTeamScheduler
+    responder: Responder
+    media: MediaConverter
 
 
 def build_from_config(cfg: Config) -> Built:
@@ -241,6 +252,9 @@ def build_from_config(cfg: Config) -> Built:
     used = {cfg.guards[g]["endpoint"] for g in referenced if "endpoint" in cfg.guards.get(g, {})} | set(cfg.backends.values())
     if cfg.quarantine:
         used.add(cfg.quarantine["endpoint"])
+    # The attack model runs on demand, so it is never part of "ready".
+    on_demand = {cfg.lab.generate.endpoint} if cfg.lab.generate.endpoint else set()
+    used |= on_demand | ({cfg.media.transcriber} if cfg.media.transcriber else set())
     if unknown := used - set(cfg.endpoints):
         raise ValueError(f"undefined endpoints referenced: {sorted(unknown)}")
     clients = {
@@ -259,9 +273,17 @@ def build_from_config(cfg: Config) -> Built:
             if hasattr(g, "load"):
                 g.load()
 
+    known_rules = {r.id for r in RULES}
+    if unknown_rules := {p.rule for p in cfg.response.playbooks} - known_rules:
+        raise ValueError(f"response playbooks name unknown alert rules: {sorted(unknown_rules)}; known: {sorted(known_rules)}")
+
+    store = Store(cfg.soc.db_path)
+    store.prune_events(cfg.soc.retention_days)
+    posture = Posture(store)
+
     def gate(key: str) -> Gate:
         gc = cfg.gates[key]
-        return Gate([guards[n] for n in gc.guards], mode=gc.mode, timeout_s=gc.timeout_s,
+        return Gate([guards[n] for n in gc.guards], mode=gc.mode, timeout_s=gc.timeout_s, posture=posture,
                     fail_closed=gc.fail_closed, block_threshold=gc.block_threshold, min_agreeing=gc.min_agreeing)
 
     quarantine = None
@@ -283,12 +305,12 @@ def build_from_config(cfg: Config) -> Built:
         fail_closed=cfg.output.fail_closed,
         timeout_s=cfg.output.timeout_s,
     )
-    store = Store(cfg.soc.db_path)
-    store.prune_events(cfg.soc.retention_days)
     token_env = cfg.soc.siem.http_token_env
     exporter = SiemExporter(cfg.soc.siem, os.environ.get(token_env) if token_env else None)
-    soc = Soc(store, exporter, chain_key=_chain_key(Path(cfg.soc.db_path).with_suffix(".key")))
+    anchors = (cfg.soc.anchor_path or Path(cfg.soc.db_path).with_suffix(".anchors.jsonl")) if cfg.soc.anchor_minutes > 0 else None
+    soc = Soc(store, exporter, chain_key=_chain_key(Path(cfg.soc.db_path).with_suffix(".key")), anchor_path=anchors)
     approvals = ApprovalQueue(cfg.hitl.db_path)
+    media = MediaConverter(cfg.media, clients.get(cfg.media.transcriber or ""))
     pipeline = Pipeline(
         soc=soc,
         store=store,
@@ -304,6 +326,7 @@ def build_from_config(cfg: Config) -> Built:
         executor=ActionExecutor(cfg.hitl.soar_webhook_url),
         audit=AuditLog(cfg.audit.path, log_payloads=cfg.audit.log_payloads),
         quarantine=quarantine,
+        media=media,
         speculative=cfg.pipeline.speculative,
         blocked_message=cfg.pipeline.blocked_message,
     )
@@ -311,9 +334,14 @@ def build_from_config(cfg: Config) -> Built:
     agents = AgentGuard(cfg.swarm, store=store, soc=soc, approvals=approvals, content_gate=gate("documents"),
                         goal_gate=gate("ingress"), alignment_guard=guards.get(cfg.swarm.alignment_guard or ""))
     lab = AttackLab(pipeline, store, soc, fingerprint(cfg), concurrency=cfg.lab.concurrency, corpora_dir=cfg.lab.corpora_dir)
+    responder = Responder(cfg.response, store=store, soc=soc, posture=posture, blocklist=Blocklist(store),
+                          agents=cfg.swarm.agents, quarantine=agents.set_quarantine, is_quarantined=agents.quarantined,
+                          killswitch=agents.set_killswitch, halted=lambda: agents.halted)
+    generator = AttackGenerator(clients[cfg.lab.generate.endpoint], cfg.lab.generate) if cfg.lab.generate.endpoint else None
+    scheduler = RedTeamScheduler(cfg.lab.schedule, lab, store, soc, generator)
 
     async def readiness() -> dict[str, bool]:
-        names = list(clients)
+        names = [n for n in clients if n not in on_demand]
         results = await asyncio.gather(*(clients[n].health() for n in names))
         return dict(zip(names, results, strict=True))
 
@@ -326,4 +354,5 @@ def build_from_config(cfg: Config) -> Built:
         exporter.close()
         store.close()
 
-    return Built(pipeline=pipeline, soc=soc, store=store, agents=agents, lab=lab, cfg=cfg, readiness=readiness, aclose=aclose)
+    return Built(pipeline=pipeline, soc=soc, store=store, agents=agents, lab=lab, cfg=cfg, readiness=readiness, aclose=aclose,
+                 scheduler=scheduler, responder=responder, media=media)

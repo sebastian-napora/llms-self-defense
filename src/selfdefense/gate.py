@@ -16,6 +16,7 @@ import asyncio
 import logging
 import time
 from enum import Enum
+from typing import Any
 
 from selfdefense.guards.base import Guard
 from selfdefense.types import Decision, GateDecision, GuardInput, GuardResult
@@ -38,7 +39,11 @@ class Gate:
         fail_closed: bool = True,
         block_threshold: float = 0.5,
         min_agreeing: int = 2,
+        posture: Any | None = None,
     ) -> None:
+        # While `posture.heightened` is true (automatic response, see response.py) a weighted gate
+        # behaves like a strict one: any single flag blocks.
+        self.posture = posture
         self.guards = guards
         self.mode = mode
         self.timeout_s = timeout_s
@@ -78,9 +83,10 @@ class Gate:
 
     def _decide(self, done: list[GuardResult], weights: dict[str, float], vetoes: dict[str, float], total_weight: float):
         flagged = [r for r in done if r.flagged]
-        if self.mode is GateMode.STRICT_VETO:
+        tightened = self.mode is not GateMode.STRICT_VETO and self.posture is not None and self.posture.heightened
+        if self.mode is GateMode.STRICT_VETO or tightened:
             if flagged:
-                return Decision.BLOCK, f"{flagged[0].guard} flagged", None
+                return Decision.BLOCK, f"{flagged[0].guard} flagged" + (" (gates tightened)" if tightened else ""), None
             return None, "", None
 
         weighted = sum(weights[r.guard] * r.score for r in done) / total_weight if total_weight else 0.0
