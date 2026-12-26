@@ -17,10 +17,12 @@ class LLMClient:
         api_key: str | None = None,
         api_key_env: str | None = None,
         timeout_s: float = 60.0,
+        reasoning_tokens: int = 0,
         http: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.reasoning_tokens = reasoning_tokens
         key = api_key or (os.environ.get(api_key_env) if api_key_env else None)
         self._headers = {"Authorization": f"Bearer {key}"} if key else {}
         self._http = http or httpx.AsyncClient(timeout=timeout_s)

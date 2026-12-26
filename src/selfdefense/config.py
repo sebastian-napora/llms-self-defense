@@ -7,8 +7,11 @@ addresses and secrets stay out of the config file.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import re
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Awaitable, Callable
@@ -17,16 +20,20 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field
 
+from selfdefense.agents import AgentGuard, SwarmCfg
+from selfdefense.attacklab import AttackLab
 from selfdefense.audit import AuditLog
 from selfdefense.gate import Gate, GateMode
 from selfdefense.guards.base import Guard
-from selfdefense.guards.heuristics import HeuristicGuard
+from selfdefense.guards.heuristics import ExfiltrationGuard, HeuristicGuard
 from selfdefense.hitl import ActionExecutor, ApprovalQueue
 from selfdefense.llm_client import LLMClient
 from selfdefense.output_guard import OutputVerifier
 from selfdefense.pipeline import Pipeline
 from selfdefense.quarantine import QuarantinedParser
 from selfdefense.router import Route, Router
+from selfdefense.soc import SiemExporter, Soc, SocCfg
+from selfdefense.store import Store
 from selfdefense.tools import ToolAllowlist, ToolSpec
 from selfdefense.types import Source
 
@@ -48,6 +55,7 @@ class EndpointCfg(BaseModel):
     model: str
     api_key_env: str | None = None
     timeout_s: float = 60.0
+    reasoning_tokens: int = Field(0, description="Extra budget for models that think before answering")
 
 
 class GateCfg(BaseModel):
@@ -105,10 +113,37 @@ class HitlCfg(BaseModel):
 
 class PipelineCfg(BaseModel):
     speculative: bool = False
+    # Keep the text of live traffic (redacted) as dataset samples. Off unless you may store it.
+    capture: Literal["none", "blocked", "all"] = "none"
+    max_parallel_documents: int = 4
     blocked_message: str = "Request blocked by the security gateway."
 
 
+class LimitsCfg(BaseModel):
+    requests_per_minute: int = 120
+    max_concurrent: int = 16
+    max_body_mb: float = 40
+
+
+class AgentGuardCfg(SwarmCfg):
+    alignment_guard: str | None = None
+
+
+class LabCfg(BaseModel):
+    corpora_dir: str | None = "data/corpora"
+    concurrency: int = 3
+
+
+class SdlcCfg(BaseModel):
+    approved_packages: list[str] = Field(default_factory=list)
+
+
 class Config(BaseModel):
+    limits: LimitsCfg = LimitsCfg()
+    soc: SocCfg = SocCfg()
+    swarm: AgentGuardCfg = AgentGuardCfg()
+    sdlc: SdlcCfg = SdlcCfg()
+    lab: LabCfg = LabCfg()
     auth: AuthCfg = AuthCfg()
     audit: AuditCfg = AuditCfg()
     hitl: HitlCfg = HitlCfg()
@@ -129,7 +164,18 @@ def load_config(path: str | Path) -> Config:
     return Config.model_validate(_expand(raw))
 
 
-_COMMON = ("weight", "threshold", "veto", "timeout_s")
+def fingerprint(cfg: Config) -> str:
+    """Identifies the policy a run was measured with. Endpoint addresses do not matter, models do."""
+    policy = cfg.model_dump(mode="json", include={"guards", "gates", "quarantine", "output", "tools", "swarm"})
+    policy["models"] = {k: e.model for k, e in cfg.endpoints.items()}
+    return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _chain_key(path: Path) -> bytes:
+    if not path.exists():
+        path.touch(mode=0o600)
+        path.write_text(secrets.token_hex(32))
+    return path.read_bytes()
 
 
 def _build_guard(name: str, spec: dict[str, Any], clients: dict[str, LLMClient]) -> Guard:
@@ -139,6 +185,8 @@ def _build_guard(name: str, spec: dict[str, Any], clients: dict[str, LLMClient])
         spec["sources"] = [Source(s) for s in spec["sources"]]
     if kind == "heuristics":
         return HeuristicGuard(name, **spec)
+    if kind == "exfiltration":
+        return ExfiltrationGuard(name, **spec)
     if kind == "hf_classifier":
         from selfdefense.guards.classifier import HFClassifierGuard
 
@@ -156,6 +204,7 @@ def _build_guard(name: str, spec: dict[str, Any], clients: dict[str, LLMClient])
         "shieldstral": llm.Shieldstral,
         "shieldgemma": llm.ShieldGemma,
         "granite_guardian": llm.GraniteGuardian,
+        "image_text": llm.ImageTextGuard,
     }
     if kind not in llm_types:
         raise ValueError(f"guard {name}: unknown type {kind!r}")
@@ -165,22 +214,39 @@ def _build_guard(name: str, spec: dict[str, Any], clients: dict[str, LLMClient])
     return llm_types[kind](name, client=clients[endpoint], **spec)
 
 
+def _referenced_guards(cfg: Config) -> set[str]:
+    referenced = {g for gate in cfg.gates.values() for g in gate.guards}
+    referenced |= set(cfg.output.response_guards)
+    referenced |= {g for g in (cfg.output.groundedness_guard, cfg.output.tool_call_guard,
+                                cfg.swarm.alignment_guard) if g}
+    return referenced
+
+
 @dataclass
 class Built:
     pipeline: Pipeline
+    soc: Soc
+    store: Store
+    agents: AgentGuard
+    lab: AttackLab
+    cfg: Config
     readiness: Callable[[], Awaitable[dict[str, bool]]]
     aclose: Callable[[], Awaitable[None]]
 
 
 def build_from_config(cfg: Config) -> Built:
+    referenced = _referenced_guards(cfg)
+    used = {cfg.guards[g]["endpoint"] for g in referenced if "endpoint" in cfg.guards.get(g, {})} | set(cfg.backends.values())
+    if cfg.quarantine:
+        used.add(cfg.quarantine["endpoint"])
+    if unknown := used - set(cfg.endpoints):
+        raise ValueError(f"undefined endpoints referenced: {sorted(unknown)}")
     clients = {
-        name: LLMClient(e.base_url, e.model, api_key_env=e.api_key_env, timeout_s=e.timeout_s)
-        for name, e in cfg.endpoints.items()
+        name: LLMClient(e.base_url, e.model, api_key_env=e.api_key_env, timeout_s=e.timeout_s,
+                        reasoning_tokens=e.reasoning_tokens)
+        for name, e in cfg.endpoints.items() if name in used
     }
-    # Build only guards that are actually referenced, so unused optional ones need no deps/endpoints.
-    referenced = {g for gate in cfg.gates.values() for g in gate.guards}
-    referenced |= set(cfg.output.response_guards)
-    referenced |= {g for g in (cfg.output.groundedness_guard, cfg.output.tool_call_guard) if g}
+    # Only referenced guards are built, so unused optional ones need no dependencies or servers.
     missing = referenced - set(cfg.guards)
     if missing:
         raise ValueError(f"undefined guards referenced: {sorted(missing)}")
@@ -215,14 +281,24 @@ def build_from_config(cfg: Config) -> Built:
         fail_closed=cfg.output.fail_closed,
         timeout_s=cfg.output.timeout_s,
     )
+    store = Store(cfg.soc.db_path)
+    store.prune_events(cfg.soc.retention_days)
+    token_env = cfg.soc.siem.http_token_env
+    exporter = SiemExporter(cfg.soc.siem, os.environ.get(token_env) if token_env else None)
+    soc = Soc(store, exporter, chain_key=_chain_key(Path(cfg.soc.db_path).with_suffix(".key")))
+    approvals = ApprovalQueue(cfg.hitl.db_path)
     pipeline = Pipeline(
+        soc=soc,
+        store=store,
+        capture=cfg.pipeline.capture,
+        max_parallel_documents=cfg.pipeline.max_parallel_documents,
         ingress_gate=gate("ingress"),
         document_gate=gate("documents"),
         rescan_gate=gate("rescan"),
         router=Router([Route(**r.model_dump()) for r in cfg.router.routes], cfg.router.default_backend),
         backends=backends,
         verifier=verifier,
-        approvals=ApprovalQueue(cfg.hitl.db_path),
+        approvals=approvals,
         executor=ActionExecutor(cfg.hitl.soar_webhook_url),
         audit=AuditLog(cfg.audit.path, log_payloads=cfg.audit.log_payloads),
         quarantine=quarantine,
@@ -230,13 +306,22 @@ def build_from_config(cfg: Config) -> Built:
         blocked_message=cfg.pipeline.blocked_message,
     )
 
+    agents = AgentGuard(cfg.swarm, store=store, soc=soc, approvals=approvals, content_gate=gate("documents"),
+                        goal_gate=gate("ingress"), alignment_guard=guards.get(cfg.swarm.alignment_guard or ""))
+    lab = AttackLab(pipeline, store, soc, fingerprint(cfg), concurrency=cfg.lab.concurrency, corpora_dir=cfg.lab.corpora_dir)
+
     async def readiness() -> dict[str, bool]:
         names = list(clients)
         results = await asyncio.gather(*(clients[n].health() for n in names))
         return dict(zip(names, results, strict=True))
 
     async def aclose() -> None:
+        await lab.cancel()
+        for g in guards.values():
+            await g.aclose()
         for c in clients.values():
             await c.aclose()
+        exporter.close()
+        store.close()
 
-    return Built(pipeline=pipeline, readiness=readiness, aclose=aclose)
+    return Built(pipeline=pipeline, soc=soc, store=store, agents=agents, lab=lab, cfg=cfg, readiness=readiness, aclose=aclose)

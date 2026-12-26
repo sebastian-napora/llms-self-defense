@@ -6,6 +6,9 @@ auth:
 audit:
   path: data/audit.jsonl
 
+soc:
+  db_path: data/soc.sqlite
+
 hitl:
   db_path: data/hitl.sqlite
 
@@ -16,19 +19,24 @@ endpoints:
     api_key_env: GENERAL_LLM_API_KEY
 
 guards:
+  exfiltration: {type: exfiltration}
   heuristics: {type: heuristics, threshold: 0.8, weight: 0.5, veto: true}
   prompt_guard:
     type: hf_classifier
     model: meta-llama/Llama-Prompt-Guard-2-86M
+    revision: a8ded8e697ce7c355e395a0df51f94adb4a2fd27
     malicious_labels: [LABEL_1]
     threshold: 0.9
+    timeout_s: 15
   deberta:
     type: hf_classifier
     model: protectai/deberta-v3-base-prompt-injection-v2
+    revision: 90c9989b1a342275dd0d1a95aad283c04e075671
     malicious_labels: [INJECTION]
     threshold: 0.95
     weight: 0.5
     veto: false
+    timeout_s: 15
 
 gates:
   ingress:   {mode: weighted, guards: [heuristics, prompt_guard, deberta], min_agreeing: 2, block_threshold: 0.6}
@@ -40,3 +48,6 @@ router:
 
 backends:
   general: general
+
+output:
+  response_guards: [exfiltration]

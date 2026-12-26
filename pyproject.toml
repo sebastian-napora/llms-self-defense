@@ -1,6 +1,6 @@
 [project]
 name = "llms-self-defense"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-defense gateway for LLM apps: parallel guard models with early-exit veto, dual-LLM quarantine, security-specialist routing, output verification and human-in-the-loop approval."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -33,6 +33,7 @@ dev = [
 [project.scripts]
 selfdefense-gateway = "selfdefense.server:main"
 selfdefense-redteam = "selfdefense.redteam:main"
+selfdefense-scan = "selfdefense.sdlc:main"
 
 [build-system]
 requires = ["hatchling"]

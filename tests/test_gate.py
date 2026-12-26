@@ -82,3 +82,21 @@ async def test_no_applicable_guards_fails_closed_for_content():
     img.handles_text, img.handles_images = False, True
     assert (await Gate([img], fail_closed=True).evaluate(GuardInput(text="hi"))).blocked
     assert not (await Gate([img], fail_closed=True).evaluate(GuardInput(text=""))).blocked
+
+
+async def test_long_text_is_split_for_guards_with_a_limit():
+    class Spot(FakeGuard):
+        async def check(self, item):
+            self.calls += 1
+            assert len(item.text) <= 1000
+            return self.result(1.0 if "NEEDLE" in item.text else 0.0)
+
+    guard = Spot("spot", max_chars=1000)
+    text = "a" * 7300 + "NEEDLE" + "b" * 3000
+    assert (await Gate([guard]).evaluate(GuardInput(text=text))).blocked
+    assert guard.calls > 5
+
+
+async def test_exhaustive_mode_scores_every_guard():
+    d = await Gate([FakeGuard("a", score=1.0), FakeGuard("b", delay=0.1)]).evaluate(GuardInput(text="x"), exhaustive=True)
+    assert d.blocked and {r.guard for r in d.results} == {"a", "b"} and d.cancelled == []

@@ -79,6 +79,7 @@ class ToolCall(BaseModel):
 
 class ActionStatus(str, Enum):
     PENDING = "pending"
+    EXECUTING = "executing"
     APPROVED = "approved"
     REJECTED = "rejected"
     EXECUTED = "executed"

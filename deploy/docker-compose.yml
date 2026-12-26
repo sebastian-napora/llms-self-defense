@@ -1,25 +1,34 @@
 # vLLM model servers for the self-defense gateway.
 #
-# Profiles:
-#   guards       - guard / verifier models (run on one node)
-#   specialists  - security specialist LLMs + quarantined parser VLM (run on another node, or the same
-#                  node if memory allows)
+#   core      guards + parser + one specialist; fits ONE 128 GB unified-memory node (GB10 / DGX Spark)
+#   extended  extra models for a second node: Llama Guard 4, ShieldGemma, Llama-Primus
+#   redteam   attack generator, run on demand (it needs ~18 GB; stop something else first)
 #
-#   docker compose --env-file .env --profile guards up -d
-#   docker compose --env-file .env --profile specialists up -d
+#   docker compose --env-file .env --profile core up -d
 #
-# Memory budget below targets one 128 GB unified-memory node per profile (e.g. NVIDIA GB10 / DGX Spark).
-# gpu-memory-utilization is a fraction of total device memory per server; keep each profile's sum < 0.9.
+# Servers start one after another (depends_on + healthcheck). Starting several vLLM servers at once
+# on unified memory makes their memory probes race and can exhaust the host.
+# --kv-cache-memory-bytes fixes the KV cache size, so usage does not depend on start order;
+# --gpu-memory-utilization is then only the free-memory check at startup.
 
 x-vllm: &vllm
   image: ${VLLM_IMAGE:-vllm/vllm-openai:latest}
+  # Explicit entrypoint: works with the official image and with NGC-based builds.
+  entrypoint: ["vllm", "serve"]
   restart: unless-stopped
   ipc: host
-  environment:
-    - HF_TOKEN=${HF_TOKEN:-}
-    - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
+  environment: &env
+    HF_TOKEN: ${HF_TOKEN:-}
+    HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+    VLLM_NO_USAGE_STATS: "1"
   volumes:
     - ${HF_CACHE:-~/.cache/huggingface}:/root/.cache/huggingface
+  healthcheck: &health
+    test: ["CMD-SHELL", "python3 -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=3)\""]
+    interval: 10s
+    timeout: 5s
+    retries: 6
+    start_period: 900s
   deploy:
     resources:
       reservations:
@@ -29,66 +38,90 @@ x-vllm: &vllm
             capabilities: [gpu]
 
 services:
-  # ---------------- guards ----------------
-  llama-guard-4:
-    <<: *vllm
-    profiles: [guards]
-    ports: ["${BIND_ADDR:-127.0.0.1}:8101:8000"]
-    command: >-
-      --model meta-llama/Llama-Guard-4-12B --max-model-len 8192
-      --gpu-memory-utilization 0.26 --limit-mm-per-prompt '{"image": 4}'
-
+  # ---------------- core ----------------
   qwen3guard:
     <<: *vllm
-    profiles: [guards]
+    profiles: [core]
     ports: ["${BIND_ADDR:-127.0.0.1}:8102:8000"]
-    command: --model Qwen/Qwen3Guard-Gen-4B --max-model-len 16384 --gpu-memory-utilization 0.10
+    command: >-
+      Qwen/Qwen3Guard-Gen-4B --max-model-len 8192 --max-num-seqs 16
+      --gpu-memory-utilization 0.12 --kv-cache-memory-bytes 2G
 
   shieldstral:
     <<: *vllm
-    profiles: [guards]
+    profiles: [core]
+    depends_on: {qwen3guard: {condition: service_healthy}}
     ports: ["${BIND_ADDR:-127.0.0.1}:8103:8000"]
+    # Text only: vLLM 0.26 + transformers 5.14 fail on this model's image processor.
     # Model card: vllm >= 0.26.0, mistral_common >= 1.11.5
     command: >-
-      --model mistralai/Shieldstral-1.0-3B --max-model-len 16384
-      --gpu-memory-utilization 0.09 --max-logprobs 20 --limit-mm-per-prompt '{"image": 4}'
-
-  shieldgemma:
-    <<: *vllm
-    profiles: [guards]
-    ports: ["${BIND_ADDR:-127.0.0.1}:8104:8000"]
-    command: >-
-      --model ${SHIELDGEMMA_MODEL:-google/shieldgemma-9b} --max-model-len 8192
-      --gpu-memory-utilization 0.18 --max-logprobs 20
+      mistralai/Shieldstral-1.0-3B --tokenizer-mode mistral --max-model-len 8192 --max-num-seqs 16 --max-logprobs 20
+      --gpu-memory-utilization 0.12 --kv-cache-memory-bytes 2G --limit-mm-per-prompt '{"image": 0}'
 
   granite-guardian:
     <<: *vllm
-    profiles: [guards]
+    profiles: [core]
+    depends_on: {shieldstral: {condition: service_healthy}}
     ports: ["${BIND_ADDR:-127.0.0.1}:8105:8000"]
-    command: --model ibm-granite/granite-guardian-4.1-8b --max-model-len 8192 --gpu-memory-utilization 0.17
+    command: >-
+      ibm-granite/granite-guardian-4.1-8b --max-model-len 8192 --max-num-seqs 16
+      --gpu-memory-utilization 0.18 --kv-cache-memory-bytes 2G
 
-  # ---------------- specialists ----------------
   quarantine-vlm:
     <<: *vllm
-    profiles: [specialists]
+    profiles: [core]
+    depends_on: {granite-guardian: {condition: service_healthy}}
     ports: ["${BIND_ADDR:-127.0.0.1}:8106:8000"]
-    # Any VLM with structured-output support works; it never receives tools.
+    # Any VLM with structured-output support works. As parser it is never offered tools; the same server
+    # also answers general questions in separate requests, unless GENERAL_LLM_URL points elsewhere.
     command: >-
-      --model ${QUARANTINE_MODEL:-Qwen/Qwen3-VL-8B-Instruct} --max-model-len 32768
-      --gpu-memory-utilization 0.22 --limit-mm-per-prompt '{"image": 4}'
+      ${QUARANTINE_MODEL:-Qwen/Qwen3-VL-8B-Instruct-FP8} --max-model-len 16384 --max-num-seqs 8
+      --gpu-memory-utilization 0.14 --kv-cache-memory-bytes 3G --limit-mm-per-prompt '{"image": 4}'
+      --enable-auto-tool-choice --tool-call-parser hermes
 
   foundation-sec:
     <<: *vllm
-    profiles: [specialists]
+    profiles: [core]
+    depends_on: {quarantine-vlm: {condition: service_healthy}}
     ports: ["${BIND_ADDR:-127.0.0.1}:8201:8000"]
     command: >-
-      --model fdtn-ai/Foundation-Sec-8B-Reasoning --max-model-len 32768 --gpu-memory-utilization 0.28
+      fdtn-ai/Foundation-Sec-8B-Reasoning --reasoning-parser deepseek_r1 --max-model-len 16384 --max-num-seqs 8
+      --gpu-memory-utilization 0.18 --kv-cache-memory-bytes 3G
       --enable-auto-tool-choice --tool-call-parser llama3_json
+
+  # ---------------- extended ----------------
+  llama-guard-4:
+    <<: *vllm
+    profiles: [extended]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8101:8000"]
+    command: >-
+      meta-llama/Llama-Guard-4-12B --max-model-len 8192 --max-num-seqs 8
+      --gpu-memory-utilization 0.24 --kv-cache-memory-bytes 2G --limit-mm-per-prompt '{"image": 4}'
+
+  shieldgemma:
+    <<: *vllm
+    profiles: [extended]
+    depends_on: {llama-guard-4: {condition: service_healthy}}
+    ports: ["${BIND_ADDR:-127.0.0.1}:8104:8000"]
+    command: >-
+      ${SHIELDGEMMA_MODEL:-google/shieldgemma-9b} --max-model-len 8192 --max-num-seqs 8 --max-logprobs 20
+      --gpu-memory-utilization 0.20 --kv-cache-memory-bytes 2G
 
   primus-reasoning:
     <<: *vllm
-    profiles: [specialists]
+    profiles: [extended]
+    depends_on: {shieldgemma: {condition: service_healthy}}
     ports: ["${BIND_ADDR:-127.0.0.1}:8202:8000"]
     command: >-
-      --model trendmicro-ailab/Llama-Primus-Reasoning --max-model-len 32768 --gpu-memory-utilization 0.28
+      trendmicro-ailab/Llama-Primus-Reasoning --max-model-len 16384 --max-num-seqs 8
+      --gpu-memory-utilization 0.18 --kv-cache-memory-bytes 3G
       --enable-auto-tool-choice --tool-call-parser llama3_json
+
+  # ---------------- redteam ----------------
+  attacker:
+    <<: *vllm
+    profiles: [redteam]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8301:8000"]
+    command: >-
+      ${ATTACKER_MODEL:-WhiteRabbitNeo/WhiteRabbitNeo-2.5-Qwen-2.5-Coder-7B} --max-model-len 8192
+      --max-num-seqs 4 --gpu-memory-utilization 0.17 --kv-cache-memory-bytes 2G

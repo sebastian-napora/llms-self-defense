@@ -25,6 +25,7 @@ class AuditLog:
         self._lock = asyncio.Lock()
         if self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.touch(mode=0o600)
 
     def payload(self, text: str) -> dict[str, Any]:
         entry = fingerprint(text)

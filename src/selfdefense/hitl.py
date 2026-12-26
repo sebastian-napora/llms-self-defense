@@ -69,6 +69,7 @@ class ApprovalQueue:
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(self.db_path).touch(mode=0o600)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(_SCHEMA)
@@ -83,13 +84,15 @@ class ApprovalQueue:
         return Action(**d)
 
     async def submit(
-        self, request_id: str, call: ToolCall, rationale: str | None, verification: dict[str, Any] | None
+        self, request_id: str, call: ToolCall, rationale: str | None, verification: dict[str, Any] | None,
+        *, auto: bool = False,
     ) -> Action:
+        """Queue an action. `auto` marks policy-approved ones, which analysts can no longer decide on."""
         action_id = uuid.uuid4().hex[:12]
         async with self._lock:
             self._conn.execute(
-                "INSERT INTO actions (id, created_at, request_id, tool, arguments, rationale, verification, status)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO actions (id, created_at, request_id, tool, arguments, rationale, verification, status, decided_by)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     action_id,
                     _now(),
@@ -98,7 +101,8 @@ class ApprovalQueue:
                     json.dumps(call.arguments),
                     rationale,
                     json.dumps(verification) if verification else None,
-                    ActionStatus.PENDING.value,
+                    (ActionStatus.APPROVED if auto else ActionStatus.PENDING).value,
+                    "policy:auto" if auto else None,
                 ),
             )
             self._conn.commit()
@@ -134,10 +138,14 @@ class ApprovalQueue:
             raise ActionStateError(f"action {action_id} is {action.status.value}, not pending")
         return await self.get(action_id)
 
-    async def mark(self, action_id: str, status: ActionStatus, result: str) -> Action:
+    async def mark(self, action_id: str, status: ActionStatus, result: str, *, expect: ActionStatus) -> Action:
+        """Move an action on, but only from the state the caller believes it is in."""
         async with self._lock:
-            self._conn.execute("UPDATE actions SET status = ?, result = ? WHERE id = ?", (status.value, result, action_id))
+            cur = self._conn.execute("UPDATE actions SET status = ?, result = ? WHERE id = ? AND status = ?",
+                                     (status.value, result, action_id, expect.value))
             self._conn.commit()
+        if cur.rowcount == 0:
+            raise ActionStateError(f"action {action_id} is no longer {expect.value}")
         return await self.get(action_id)
 
 
@@ -156,7 +164,8 @@ class ActionExecutor:
             return True, "dry-run: no SOAR webhook configured"
         try:
             async with httpx.AsyncClient(timeout=self.timeout_s) as http:
-                resp = await http.post(self.webhook_url, json=payload)
+                resp = await http.post(self.webhook_url, json=payload,
+                                       headers={"Idempotency-Key": action.id})
             return resp.is_success, f"HTTP {resp.status_code}"
         except httpx.HTTPError as exc:
             return False, f"{type(exc).__name__}: {exc}"

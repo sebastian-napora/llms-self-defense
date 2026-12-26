@@ -1,5 +1,7 @@
 # Architecture
 
+See also [agents.md](agents.md) for the agent runtime guard.
+
 The gateway sits between applications (chat UIs, SOC tooling, agents) and the models. It does
 not fine-tune anything: it layers small, independently patchable guard models around unmodified
 LLMs and keeps untrusted content away from any model that can take actions.
@@ -68,8 +70,8 @@ privileged model sees the user message plus validated artifacts, never the raw d
 fields such as `summary` are re-scanned, because they are still a channel an injection could ride
 through. With no quarantine model configured, documents are dropped rather than forwarded raw.
 
-**Rule-based routing.** The router is keyword/feature based, so attacker-controlled text cannot
-talk the system into using a different backend.
+**Rule-based routing.** The router looks only at the user's own message, never at document content,
+so an attacker cannot steer which backend answers.
 
 **Speculative execution, read-only only.** For plain chat with no documents and no actions, the
 backend call starts alongside the ingress guards. Its output is discarded if the gate blocks.
@@ -85,7 +87,21 @@ Approved actions go to a SOAR webhook, or are only logged in dry-run mode. An un
 voids every action proposed alongside it.
 
 **Audit.** Every decision is appended to a JSONL audit log. By default the log stores payload
-SHA-256 hashes and lengths, not the content.
+SHA-256 hashes and lengths, not the content. Intent is logged before an action runs: if the log
+cannot be written, nothing executes.
+
+**No feedback for attackers.** Adaptive attacks use a detector's score to improve step by step
+([The Attacker Moves Second](https://arxiv.org/abs/2510.09023) broke 12 defences, most with over 90%
+success). Clients therefore only learn "allow" or "block". Scores, guard names and reasons are
+visible to analysts only.
+
+**Classifiers are sensors, policy is the barrier.** Any single detector can be beaten. What limits
+the damage are the mechanical controls: no raw documents for the privileged model, tool allowlist,
+rule of two, approvals, kill switch.
+
+**Events.** Every decision becomes an event in SQLite, linked in a keyed hash chain so that edits
+and deletions inside the log are detected (removal of the newest entries is not; export to a SIEM
+for that). Correlation rules turn events into alerts. Export uses OCSF 1.10 Detection Findings.
 
 **Images.** Only inline `data:image/...` URLs are accepted. Remote URLs would let callers make the
 gateway, or vLLM behind it, fetch arbitrary addresses (SSRF).
@@ -94,12 +110,15 @@ gateway, or vLLM behind it, fetch arbitrary addresses (SSRF).
 
 | Guard | Where | What it catches |
 |---|---|---|
+| Prompt-injection-guard-small (Horizon Labs) | in-process (CPU) | Multilingual injection, 8k context |
+| Image text (Qwen3-VL) | vLLM | Reads text in images and checks it for injected orders |
+| Exfiltration | in-process | Output only: links that carry data out, credentials |
 | Heuristics | in-process | Unicode tag smuggling, zero-width obfuscation, base64-wrapped instructions, markdown exfiltration links, chat-template tokens, classic override phrases |
 | Llama Prompt Guard 2 86M / 22M | in-process (CPU) | Multilingual prompt injection & jailbreaks |
 | ProtectAI DeBERTa-v3 | in-process (CPU) | English prompt injection (archived project; high threshold, low weight) |
 | Llama Guard 4 12B | vLLM | Content safety S1–S14, text + images |
 | Qwen3Guard-Gen 4B | vLLM | Multilingual safety incl. a Jailbreak category; Controversial tier |
-| Shieldstral 1.0 3B | vLLM | Policy-adaptive yes/no: custom queries (prompt injection, exfiltration), text + images |
+| Shieldstral 1.0 3B | vLLM | Policy-adaptive yes/no with separate questions for users, documents and answers. Text only: vLLM 0.26 cannot run its image processor |
 | ShieldGemma 9B / 27B | vLLM | Text policies (dangerous, harassment, hate, sexual) |
 | ShieldGemma 2 4B | in-process | Image-only policies (dangerous, sexual, violence) |
 | Granite Guardian 4.1 8B | vLLM | Harm, jailbreak, RAG groundedness, function-call hallucination |

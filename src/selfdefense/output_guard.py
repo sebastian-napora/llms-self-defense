@@ -20,6 +20,7 @@ class OutputVerdict:
     allowed: bool
     reasons: list[str] = field(default_factory=list)
     results: list[GuardResult] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -60,15 +61,19 @@ class OutputVerifier:
             return OutputVerdict(allowed=True)
         item = GuardInput(text=response, prompt=prompt, source=Source.ASSISTANT)
         checks = [self._safe(g, item) for g in self.response_guards]
-        if documents and self.groundedness_guard:
-            grounded_item = GuardInput(text=response, prompt=prompt, documents=documents, source=Source.ASSISTANT)
-            checks.append(self._safe(self.groundedness_guard, grounded_item))
+        grounded = bool(documents and self.groundedness_guard)
+        if grounded:
+            checks.append(self._safe(self.groundedness_guard, item.model_copy(update={"documents": documents})))
         results = list(await asyncio.gather(*checks))
+        # Advice and background knowledge are not "in the document", so an ungrounded answer is
+        # shown with a warning rather than blocked.
+        warnings = ["answer contains claims not supported by the documents"] if grounded and results[-1].flagged else []
+        blocking = results[:-1] if grounded else results
         reasons = [f"{r.guard}: {', '.join(r.categories) or 'flagged'}" + (f" ({r.error})" if r.error else "")
-                   for r in results if r.flagged]
-        return OutputVerdict(allowed=not reasons, reasons=reasons, results=results)
+                   for r in blocking if r.flagged]
+        return OutputVerdict(allowed=not reasons, reasons=reasons, results=results, warnings=warnings)
 
-    async def verify_tool_call(self, prompt: str, call: ToolCall) -> ToolVerdict:
+    async def verify_tool_call(self, prompt: str, call: ToolCall, documents: list[str] | None = None) -> ToolVerdict:
         errors = self.allowlist.check(call)
         if errors:  # mechanical rejection; no point asking a model
             return ToolVerdict(call=call, allowed=False, reasons=errors)
@@ -78,6 +83,7 @@ class OutputVerifier:
             item = GuardInput(
                 text=call.model_dump_json(),
                 prompt=prompt,
+                documents=documents or [],
                 tools=[spec.openai_tool()["function"]],
                 source=Source.ASSISTANT,
             )

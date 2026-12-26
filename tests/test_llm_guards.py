@@ -63,6 +63,9 @@ def test_yes_no_score_renormalises():
     data = chat_reply("yes", top=[("yes", math.log(0.6)), ("no", math.log(0.2)), ("maybe", math.log(0.2))])
     assert yes_no_score(data) == pytest.approx(0.75)
     assert yes_no_score(chat_reply("Yes")) == 1.0  # no logprobs -> text fallback
+    for unusable in ("I cannot", ""):
+        with pytest.raises(ValueError):  # must fail closed, not count as "no"
+            yes_no_score(chat_reply(unusable))
 
 
 async def test_llama_guard_sends_content_parts_and_images():
