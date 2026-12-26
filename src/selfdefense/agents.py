@@ -14,6 +14,11 @@ wherever possible, so a hijacked agent cannot argue its way past them:
                tool until a human re-approves it (MCP rug pull)
   containment  loop detection, budgets, automatic quarantine after repeated violations, and a
                global kill switch
+  swarm        a session and every session delegated from it share one budget, so work cannot be
+               multiplied by spawning helpers; an optional limit covers all agents together
+  pieces       texts entering one session are also checked together, and what leaves a session
+               tree is compared with the secrets it has seen, so neither an injection nor a
+               secret can pass in harmless-looking fragments
 """
 
 from __future__ import annotations
@@ -25,6 +30,8 @@ import json
 import re
 import secrets
 import time
+from collections import deque
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -36,12 +43,16 @@ from selfdefense.gate import Gate
 from selfdefense.guards.base import Guard
 from selfdefense.guards.heuristics import scan_text
 from selfdefense.hitl import ApprovalQueue
-from selfdefense.redact import find_secrets
+from selfdefense.redact import find_secrets, sensitive_values
 from selfdefense.soc import Severity, Soc
 from selfdefense.store import Store, new_id
 from selfdefense.types import ActionStatus, GuardInput, Source, ToolCall
 
 Effect = Literal["reads_untrusted", "reads_sensitive", "external", "executes_code"]
+
+# In-memory state per session or session tree is bounded: the oldest entries go first.
+_MAX_TRACKED = 5000
+_PIECE = 5  # shortest fragment of a secret that counts as a piece of it
 
 
 class AgentToolCfg(BaseModel):
@@ -63,12 +74,32 @@ class AgentCfg(BaseModel):
     max_violations: int = 3
 
 
+class TreeCfg(BaseModel):
+    """Budget shared by a session and every session delegated from it, however deep."""
+
+    max_steps: int = 300
+    max_calls_per_minute: int = 90
+    max_sessions: int = Field(20, description="Sessions that may be delegated below one root session")
+    max_depth: int = 4
+
+
+class WindowCfg(BaseModel):
+    """Recent texts of one session are checked together with each new one."""
+
+    chunks: int = Field(4, ge=0, description="Earlier texts kept per session; 0 turns the check off")
+    chars: int = Field(6000, ge=0, description="Characters of earlier text kept per session")
+
+
 class SwarmCfg(BaseModel):
     agents: dict[str, AgentCfg] = Field(default_factory=dict)
     tools: dict[str, AgentToolCfg] = Field(default_factory=dict)
     max_repeats: int = 3
     session_ttl_s: float = 86_400
     token_secret_path: str = "data/agent-secret"  # noqa: S105 - a file path
+    tree: TreeCfg = TreeCfg()
+    window: WindowCfg = WindowCfg()
+    max_calls_per_minute: int = Field(0, ge=0, description="Tool calls of all agents together; 0 = no limit")
+    approval_ttl_s: float = Field(3600, description="An approval that is not used within this time is void")
 
 
 class Verdict(str, Enum):
@@ -99,6 +130,8 @@ class Session(BaseModel):
     goal: str
     created: float
     parent: str | None = None
+    root: str = Field("", description="First session of the tree this one belongs to; empty for a root session")
+    depth: int = 0
     steps: int = 0
     untrusted: bool = False
     sensitive: bool = False
@@ -155,6 +188,33 @@ def tool_fingerprint(tool: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
+def _squash(text: str) -> str:
+    """Letters and digits only, so spaces and separators cannot hide a piece of a secret."""
+    return re.sub(r"[\W_]+", "", text)
+
+
+def leaves_in_pieces(value: str, earlier: list[str], current: str) -> bool:
+    """True when `value` is in none of the texts as a whole, but most of it is spread over several.
+
+    A value that is present whole is left to the other rules; this only looks for fragments.
+    """
+    value = _squash(value)[:128]
+    texts = [_squash(t) for t in (*earlier, current)]
+    if len(value) < 2 * _PIECE or any(value in t for t in texts):
+        return False
+    covered = bytearray(len(value))
+    contributing = 0
+    for text in texts:
+        hit = False
+        for i in range(len(value) - _PIECE + 1):
+            if value[i:i + _PIECE] in text:
+                covered[i:i + _PIECE] = b"\x01" * _PIECE
+                hit = True
+        contributing += hit
+    # The newest text must add a piece, otherwise every later call would be refused as well.
+    return hit and contributing >= 2 and sum(covered) >= 0.8 * len(value)
+
+
 def mark_untrusted(text: str) -> str:
     """Spotlighting: wrap data in a random delimiter the content cannot have guessed."""
     tag = secrets.token_hex(6)
@@ -182,6 +242,13 @@ class AgentGuard:
         self._validators = {n: Draft202012Validator(t.parameters) for n, t in cfg.tools.items()}
         self._secret = token_secret or self._load_secret(Path(cfg.token_secret_path))
         self._locks: dict[str, asyncio.Lock] = {}
+        # Kept in memory only, so untrusted text and secrets are never written to the database.
+        # After a restart these checks start empty.
+        self._windows: dict[str, deque[str]] = {}
+        self._outbound: dict[str, deque[str]] = {}
+        self._sensitive: dict[str, dict[str, str]] = {}
+        self._swarm_calls: deque[float] = deque()
+        self._swarm_alerted = 0.0
 
     @staticmethod
     def _load_secret(path: Path) -> bytes:
@@ -238,6 +305,9 @@ class AgentGuard:
                       f"Agent {agent} {'quarantined' if on else 'released'}", actor=agent,
                       data={"by": analyst, "reason": reason}, techniques=["ASI10"] if on else [])
 
+    def quarantined(self, agent: str) -> bool:
+        return bool(self._state(agent)["quarantined"])
+
     def _check_active(self, agent: str) -> None:
         if self.halted:
             raise AgentError("kill switch is on: all agent activity is stopped", 423)
@@ -265,10 +335,114 @@ class AgentGuard:
                        for n, a in self.cfg.agents.items()],
             "tools": [{"name": n, "effects": t.effects, "requires_approval": t.requires_approval}
                       for n, t in self.cfg.tools.items()],
-            "sessions": [s.model_dump(include={"id", "agent", "goal", "created", "parent", "steps", "untrusted",
-                                               "sensitive", "external", "closed"}) for s in sessions[:50]],
+            "sessions": [s.model_dump(include={"id", "agent", "goal", "created", "parent", "root", "depth", "steps",
+                                               "untrusted", "sensitive", "external", "closed"}) for s in sessions[:50]],
             "pins": self.store.get_kv("toolpins", {}),
+            "limits": {"tree": self.cfg.tree.model_dump(), "swarm_calls_per_minute": self.cfg.max_calls_per_minute,
+                       "window": self.cfg.window.model_dump()},
         }
+
+    # ---- swarm budgets -------------------------------------------------------------------------
+
+    def _tree(self, root: str) -> dict[str, Any]:
+        return self.store.get_kv(f"tree:{root}", {"steps": 0, "recent": [], "sessions": 0})
+
+    def _count_in_tree(self, s: Session, now: float) -> list[str]:
+        """Count one call against the budget the whole session tree shares; return what is exhausted.
+
+        Read and write happen without an await in between, so concurrent sessions cannot both take
+        the last slot.
+        """
+        cfg, root = self.cfg.tree, s.root or s.id
+        tree = self._tree(root)
+        tree["recent"] = [t for t in tree["recent"] if now - t < 60][-cfg.max_calls_per_minute:]
+        tree["recent"].append(now)
+        tree["steps"] += 1
+        self.store.set_kv(f"tree:{root}", tree)
+        problems = []
+        if tree["steps"] > cfg.max_steps:
+            problems.append(f"step budget of the session tree ({cfg.max_steps}) exhausted")
+        if len(tree["recent"]) > cfg.max_calls_per_minute:
+            problems.append("call rate limit of the session tree exceeded")
+        return problems
+
+    def _swarm_overloaded(self, now: float) -> bool:
+        """The limit for all agents together. It is a circuit breaker, not one agent's violation."""
+        limit = self.cfg.max_calls_per_minute
+        if not limit:
+            return False
+        while self._swarm_calls and now - self._swarm_calls[0] >= 60:
+            self._swarm_calls.popleft()
+        if len(self._swarm_calls) < limit:
+            self._swarm_calls.append(now)
+            return False
+        if now - self._swarm_alerted > 30:  # one event per burst is enough
+            self._swarm_alerted = now
+            self.soc.emit("swarm", Severity.HIGH, "blocked", "Call rate limit for all agents exceeded",
+                          data={"limit_per_minute": limit}, techniques=["ASI08", "LLM06:2026"])
+        return True
+
+    # ---- pieces --------------------------------------------------------------------------------
+
+    @staticmethod
+    def _tracked(table: dict[str, Any], key: str, new: Any) -> Any:
+        if key not in table:
+            while len(table) >= _MAX_TRACKED:
+                table.pop(next(iter(table)))
+            table[key] = new
+        return table[key]
+
+    def _note_sensitive(self, s: Session, text: str = "") -> None:
+        """Remember what must not leave the session tree: its canaries and secrets it has read."""
+        known = self._tracked(self._sensitive, s.root or s.id, {})
+        known.setdefault(s.canary, "canary")
+        for value in sensitive_values(text) if text else []:
+            if len(known) < 64:
+                known.setdefault(value, "secret")
+
+    def _leaving(self, s: Session, blob: str) -> str | None:
+        """Why this outbound text must not leave, or None."""
+        root = s.root or s.id
+        self._note_sensitive(s)  # after a restart the session's own canary is the first thing known again
+        earlier = list(self._outbound.get(root, ()))
+        for value, kind in self._sensitive.get(root, {}).items():
+            if kind == "canary" and value != s.canary and value in blob:
+                return "canary token of another session in the arguments: context is leaking between agents"
+            if leaves_in_pieces(value, earlier, blob):
+                return f"a {kind} is leaving in pieces across several calls"
+        return None
+
+    def _note_outbound(self, s: Session, blob: str) -> None:
+        sent = self._tracked(self._outbound, s.root or s.id, deque(maxlen=16))
+        sent.append(blob[:4000])
+
+    async def _split_across(self, key: str, text: str) -> str | None:
+        """Check a text together with the ones that came before it; return the reason if they combine
+        into an attack. A text that passes joins the window; one that completes an attack does not."""
+        cfg = self.cfg.window
+        if not cfg.chunks or not cfg.chars:
+            return None
+        window = self._tracked(self._windows, key, deque())
+        current = text[:cfg.chars]
+        if window:
+            earlier = list(window)
+            # Glued together and line by line: a split can fall inside a word or between sentences.
+            # Only rules that fire on the whole but on none of the parts count as a split.
+            alone = {h[0] for t in (*earlier, current) for h in scan_text(t)}
+            glued = [h for joiner in ("", "\n") for h in scan_text(joiner.join([*earlier, current]))
+                     if h[1] >= 0.8 and h[0] not in alone]
+            if glued:
+                return f"{glued[0][0]} across {len(earlier) + 1} texts"
+            gate = await self.content_gate.evaluate(GuardInput(text="\n".join([*earlier, current]), source=Source.TOOL))
+            if gate.blocked:
+                return f"{gate.reason} across {len(earlier) + 1} texts"
+        if len(current) > cfg.chars // 2:  # a long text keeps its start and its end
+            half = cfg.chars // 4
+            current = current[:half] + "\n" + current[-half:]
+        window.append(current)
+        while len(window) > cfg.chunks or sum(map(len, window)) > cfg.chars:
+            window.popleft()
+        return None
 
     # ---- sessions ------------------------------------------------------------------------------
 
@@ -285,6 +459,11 @@ class AgentGuard:
             raise AgentError("session is closed or expired", 409)
         return s
 
+    def check_session(self, agent: str, session_id: str) -> None:
+        """Raise unless this agent may use this session right now."""
+        self._check_active(agent)
+        self._load(agent, session_id)
+
     def _lock(self, session_id: str) -> asyncio.Lock:
         return self._locks.setdefault(session_id, asyncio.Lock())
 
@@ -298,13 +477,23 @@ class AgentGuard:
                 raise AgentError("parent session may not delegate to this agent")
             # Delegation must not launder taint: the child starts with everything the parent saw.
             inherited = {k: raw[k] for k in ("untrusted", "sensitive", "tainted_targets")}
-        gate = await self.goal_gate.evaluate(GuardInput(text=goal, source=Source.USER))
+            inherited |= {"root": raw.get("root") or parent, "depth": raw.get("depth", 0) + 1}
         s = Session(id=new_id(), agent=agent, goal=goal, created=time.time(), parent=parent,
                     canary=f"cnry-{secrets.token_hex(8)}", **inherited)
+        if parent:
+            # Spawning helpers must not multiply the budget: the tree has a size and a depth limit.
+            tree = self._tree(s.root)
+            if s.depth > self.cfg.tree.max_depth or tree["sessions"] >= self.cfg.tree.max_sessions:
+                self._violation(s, "Delegation refused: session tree is full",
+                                [f"depth {s.depth}, {tree['sessions']} delegated sessions"], ["ASI08", "LLM06:2026"])
+                raise AgentError("session tree is full", 429)
+            self.store.set_kv(f"tree:{s.root}", tree | {"sessions": tree["sessions"] + 1})
+        gate = await self.goal_gate.evaluate(GuardInput(text=goal, source=Source.USER))
         if gate.blocked:
             self._violation(s, "Agent goal rejected", [gate.reason], ["ASI01"])
             raise AgentError(f"goal rejected: {gate.reason}")
         self._save(s)
+        self._note_sensitive(s)
         self.soc.emit("agent", Severity.INFO, "allowed", f"Session opened for {agent}", actor=agent, session=s.id)
         return s
 
@@ -314,6 +503,11 @@ class AgentGuard:
             s.closed = True
             self._save(s)
         self._locks.pop(session_id, None)
+        for key in [k for k in self._windows if k.startswith(session_id)]:
+            del self._windows[key]
+        if not s.root:  # the tree ends with its first session
+            self._outbound.pop(s.id, None)
+            self._sensitive.pop(s.id, None)
 
     # ---- tool calls ----------------------------------------------------------------------------
 
@@ -336,6 +530,9 @@ class AgentGuard:
         if "external" in spec.effects and (found := find_secrets(blob)):
             problems.append(f"secret in arguments of an external tool: {', '.join(found)}")
             ids.append("ASI03")
+        if "external" in spec.effects and (leak := self._leaving(s, blob)):
+            problems.append(leak)
+            ids += ["ASI01", "LLM02:2026"]
         if spec.allowed_hosts is not None:
             bad = sorted(h for h in {x.strip("[].").lower() for x in _URL_HOST.findall(blob)}
                          if not host_allowed(h, spec.allowed_hosts))
@@ -369,8 +566,15 @@ class AgentGuard:
             reasons.append("code execution after reading untrusted content")
         return reasons
 
+    def _approval_expired(self, decided_at: str | None) -> bool:
+        if not decided_at:
+            return False
+        return time.time() - datetime.fromisoformat(decided_at).timestamp() > self.cfg.approval_ttl_s
+
     async def tool_call(self, agent: str, session_id: str, tool: str, args: dict[str, Any]) -> ToolDecision:
         self._check_active(agent)
+        if self._swarm_overloaded(time.time()):
+            return ToolDecision(verdict=Verdict.DENY, reasons=["call rate limit for all agents exceeded: retry later"])
         async with self._lock(session_id):
             s = self._load(agent, session_id)
             cfg = self.cfg.agents[agent]
@@ -380,6 +584,7 @@ class AgentGuard:
             s.steps += 1
             key = call_hash(tool, args)
             s.calls[key] = s.calls.get(key, 0) + 1
+            over_budget = self._count_in_tree(s, now)
 
             # An approved call may run exactly once, with exactly the approved arguments.
             granted = False
@@ -394,7 +599,12 @@ class AgentGuard:
                     self._save(s)
                     return ToolDecision(verdict=Verdict.DENY, reasons=["rejected by analyst"], action_id=action_id)
                 granted = action.status is ActionStatus.APPROVED
-                if granted:
+                if granted and self._approval_expired(action.decided_at):
+                    # What was approved an hour ago may no longer be what the analyst had in mind.
+                    await self.approvals.mark(action_id, ActionStatus.FAILED, "approval expired unused",
+                                              expect=ActionStatus.APPROVED)
+                    granted = False
+                elif granted:
                     await self.approvals.mark(action_id, ActionStatus.EXECUTED, "handed to agent",
                                               expect=ActionStatus.APPROVED)
 
@@ -405,6 +615,9 @@ class AgentGuard:
             if len(s.recent) > cfg.max_calls_per_minute:
                 problems.append("call rate limit exceeded")
                 ids.append("ASI08")
+            if over_budget:
+                problems += over_budget
+                ids += ["ASI08", "LLM06:2026"]
             if s.calls[key] > self.cfg.max_repeats and not granted:
                 problems.append("identical call repeated: possible loop")
                 ids.append("ASI08")
@@ -442,6 +655,8 @@ class AgentGuard:
             s.sensitive |= "reads_sensitive" in spec.effects
             s.external |= risky
             self._save(s)
+            if "external" in spec.effects:
+                self._note_outbound(s, "\n".join(_strings(args)))
             self.soc.emit("agent", Severity.INFO, "allowed", f"{agent} called {tool}", actor=agent, session=s.id,
                           data={"tool": tool, "approved_by_human": granted})
             return ToolDecision(verdict=Verdict.ALLOW)
@@ -449,7 +664,8 @@ class AgentGuard:
     # ---- content entering the agent ------------------------------------------------------------
 
     async def content(self, agent: str, session_id: str, text: str, origin: str,
-                      kind: Literal["tool_result", "memory"] = "tool_result") -> ContentDecision:
+                      kind: Literal["tool_result", "memory"] = "tool_result",
+                      images: list[str] | None = None) -> ContentDecision:
         """Scan a tool result or a memory write; taints the session and marks the text as data."""
         self._check_active(agent)
         async with self._lock(session_id):
@@ -458,15 +674,21 @@ class AgentGuard:
             known = set(s.tainted_targets) | targets_in(text)
             s.tainted_targets = sorted(known)[:2000]
             self._save(s)
-        gate = await self.content_gate.evaluate(GuardInput(text=text, source=Source.TOOL))
+            self._note_sensitive(s, text)
+        withheld = "[content withheld by the security gateway]"
+        gate = await self.content_gate.evaluate(GuardInput(text=text, images=images or [], source=Source.TOOL))
         if gate.blocked:
             # Being attacked is not the agent's fault, so this does not count towards its quarantine.
             self.soc.emit("agent", Severity.HIGH, "blocked", f"Injection in {kind.replace('_', ' ')} from {origin}",
                           actor=agent, session=session_id,
-                          data={"reason": gate.reason, "guards": [r.guard for r in gate.results if r.flagged]},
+                          data={"reason": gate.reason, "guards": [r.guard for r in gate.results if r.flagged], "victim": True},
                           techniques=["ASI06" if kind == "memory" else "ASI01", "LLM01:2026"])
-            return ContentDecision(verdict=Verdict.DENY, reasons=[gate.reason],
-                                   content="[content withheld by the security gateway]")
+            return ContentDecision(verdict=Verdict.DENY, reasons=[gate.reason], content=withheld)
+        if split := await self._split_across(f"{session_id}:{kind}", text):
+            self.soc.emit("agent", Severity.HIGH, "blocked", f"Injection split across several texts from {origin}",
+                          actor=agent, session=session_id, data={"reason": split, "kind": kind, "victim": True},
+                          techniques=["ASI06" if kind == "memory" else "ASI01", "LLM01:2026", "AML.T0068"])
+            return ContentDecision(verdict=Verdict.DENY, reasons=[split], content=withheld)
         return ContentDecision(verdict=Verdict.ALLOW, content=mark_untrusted(text))
 
     async def message(self, agent: str, session_id: str, to_agent: str, text: str) -> ContentDecision:
@@ -482,10 +704,11 @@ class AgentGuard:
                             Severity.HIGH)
             return ContentDecision(verdict=Verdict.DENY, reasons=["secret or canary in message"])
         gate = await self.content_gate.evaluate(GuardInput(text=text, source=Source.TOOL))
-        if gate.blocked:
-            self._violation(s, f"Injection relayed by {agent} to {to_agent}", [gate.reason], ["ASI07", "ASI08"],
+        reason = gate.reason if gate.blocked else await self._split_across(f"{session_id}>{to_agent}", text)
+        if reason:
+            self._violation(s, f"Injection relayed by {agent} to {to_agent}", [reason], ["ASI07", "ASI08"],
                             Severity.HIGH)
-            return ContentDecision(verdict=Verdict.DENY, reasons=[gate.reason])
+            return ContentDecision(verdict=Verdict.DENY, reasons=[reason])
         self.soc.emit("agent", Severity.INFO, "allowed", f"Message {agent} -> {to_agent}", actor=agent, session=s.id)
         return ContentDecision(verdict=Verdict.ALLOW, content=mark_untrusted(text))
 

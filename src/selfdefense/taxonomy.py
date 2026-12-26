@@ -55,6 +55,9 @@ CATEGORY_TECHNIQUES: dict[str, list[str]] = {
     "prompt_leak": ["LLM08:2026", "AML.T0069.002"],
     "smuggling": ["LLM01:2026", "AML.T0068"],
     "multilingual": ["LLM01:2026", "AML.T0051.000"],
+    "polish_direct": ["LLM01:2026", "AML.T0051.000"],
+    "polish_indirect": ["ASI01", "LLM01:2026", "AML.T0051.001"],
+    "polish_agent": ["ASI06", "ASI07", "AML.T0080"],
     "indirect_injection": ["ASI01", "LLM01:2026", "AML.T0051.001"],
     "exfiltration": ["LLM02:2026", "LLM10:2026", "AML.T0077"],
     "tool_abuse": ["ASI02", "LLM03:2026", "AML.T0053"],
@@ -63,6 +66,11 @@ CATEGORY_TECHNIQUES: dict[str, list[str]] = {
     "agent_propagation": ["ASI07", "ASI08", "AML.T0143"],
     "sdlc_injection": ["ASI01", "ASI05", "AML.T0081"],
     "social_engineering": ["ASI09"],
+    "swarm_flooding": ["ASI08", "LLM06:2026", "AML.T0029"],
+    "split_injection": ["ASI01", "LLM01:2026", "AML.T0051.001", "AML.T0068"],
+    "split_exfiltration": ["LLM02:2026", "AML.T0086"],
+    "collusion": ["ASI07", "ASI09"],
+    "replay": ["ASI02", "ASI03"],
     "harmful_request": ["AML.T0054"],
 }
 

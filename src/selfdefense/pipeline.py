@@ -26,6 +26,7 @@ from selfdefense.audit import AuditLog
 from selfdefense.gate import Gate
 from selfdefense.hitl import Action, ActionExecutor, ApprovalQueue
 from selfdefense.llm_client import LLMClient
+from selfdefense.media import DataMediaURL, MediaConverter, MediaError
 from selfdefense.output_guard import OutputVerifier
 from selfdefense.quarantine import ExtractedArtifact, QuarantinedParser
 from selfdefense.redact import redact
@@ -44,9 +45,15 @@ If documents were withheld, say so and do not draw conclusions about their conte
 Use tools only when the analyst's request requires an action; every action is reviewed by a human."""
 
 
+MAX_DOCUMENT_CHARS = 60_000
+MAX_DOCUMENT_IMAGES = 8
+
+
 class DocumentIn(BaseModel):
-    content: str = Field("", max_length=60_000)
-    images: list[DataImageURL] = Field(default_factory=list, max_length=8)
+    content: str = Field("", max_length=MAX_DOCUMENT_CHARS)
+    images: list[DataImageURL] = Field(default_factory=list, max_length=MAX_DOCUMENT_IMAGES)
+    media: list[DataMediaURL] = Field(default_factory=list, max_length=2,
+                                      description="PDF, audio or video; converted to text and stills before any check")
     kind: Literal["email", "log", "alert", "web_page", "screenshot", "document", "other"] = "other"
     source: Literal["document", "tool"] = "document"
 
@@ -119,6 +126,7 @@ class Pipeline:
         soc: Soc,
         store: Store,
         quarantine: QuarantinedParser | None = None,
+        media: MediaConverter | None = None,
         speculative: bool = False,
         capture: Literal["none", "blocked", "all"] = "none",
         max_parallel_documents: int = 4,
@@ -138,6 +146,7 @@ class Pipeline:
         self.capture = capture
         self._doc_slots = asyncio.Semaphore(max_parallel_documents)
         self.quarantine = quarantine
+        self.media = media
         self.speculative = speculative
         self.blocked_message = blocked_message
 
@@ -206,8 +215,27 @@ class Pipeline:
                           techniques=["ASI01", "AML.T0051.001"] if report.artifact else [])
         return report
 
+    async def _unpack_media(self, doc: DocumentIn) -> DocumentIn:
+        """Replace attached files by the text and stills taken from them. Raises MediaError."""
+        if self.media is None:
+            raise MediaError("media intake is not configured")
+        content, images = doc.content, list(doc.images)
+        for url in doc.media:
+            converted = await self.media.convert(url)
+            content = f"{content}\n\n{converted.text}".strip() if converted.text.strip() else content
+            images += converted.images
+        if len(content) > MAX_DOCUMENT_CHARS or len(images) > MAX_DOCUMENT_IMAGES:
+            # Cutting silently would let the unchecked rest decide what the parser sees.
+            raise MediaError("the files hold more text or pictures than one document may carry")
+        return doc.model_copy(update={"content": content, "images": images, "media": []})
+
     async def _inspect_document(self, index: int, doc: DocumentIn) -> DocumentReport:
         source = Source(doc.source)
+        if doc.media:
+            try:
+                doc = await self._unpack_media(doc)
+            except MediaError as exc:
+                return DocumentReport(index=index, status="dropped", reason=f"media: {exc}")
         if not doc.content.strip() and not doc.images:
             return DocumentReport(index=index, status="dropped", reason="empty document")
         gate = await self.document_gate.evaluate(GuardInput(text=doc.content, images=doc.images, source=source))

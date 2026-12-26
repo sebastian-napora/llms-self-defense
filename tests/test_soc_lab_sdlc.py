@@ -172,3 +172,26 @@ async def test_http_export_keeps_running_when_siem_is_down():
     Soc(Store(":memory:"), exporter).emit("request", Severity.INFO, "allowed", "x")
     exporter.close()
     assert exporter.failed == 1 and exporter.sent == 0
+
+
+@pytest.mark.parametrize("path,content,flagged", [
+    ("deploy/docker-compose.yml", "services:\n  a:\n    image: vllm/vllm-openai:latest\n", True),
+    ("compose.yaml", "services:\n  a:\n    image: \"${IMAGE:-nginx}\"\n", True),          # judged by its default
+    ("docker-compose.prod.yml", "services:\n  a:\n    image: nginx:1.27.3\n", False),
+    ("docker-compose.yml", "services:\n  a:\n    image: ghcr.io/org/app@sha256:" + "a" * 64 + "\n", False),
+    ("docker-compose.yml", "services:\n  a:\n    image: \"${IMAGE:?set it}\"\n", False),   # set by whoever deploys
+    ("Dockerfile", "FROM python:3.12 AS build\nRUN true\nFROM build\nFROM scratch\n", False),
+    ("docker/Dockerfile.gpu", "FROM --platform=linux/amd64 ubuntu\n", True),
+    ("docs/notes.yml", "image: nginx:latest\n", False),                                    # not a compose file
+])
+def test_container_images_must_be_pinned(path, content, flagged):
+    found = "container_image_not_pinned" in {f["rule"] for f in scan([SourceFile(path=path, content=content)])["findings"]}
+    assert found is flagged
+
+
+def test_own_compose_file_has_no_floating_image():
+    from pathlib import Path
+
+    compose = Path(__file__).resolve().parents[1] / "deploy" / "docker-compose.yml"
+    report = scan([SourceFile(path="deploy/docker-compose.yml", content=compose.read_text())])
+    assert report["findings"] == []

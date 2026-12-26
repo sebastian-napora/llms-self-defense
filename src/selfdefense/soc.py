@@ -2,6 +2,11 @@
 
 Events form a hash chain (each stores the hash of the previous one), so deleting or editing a
 row in the database is detectable. Exports use OCSF 1.10 Detection Finding records.
+
+The chain alone cannot show that its newest entries were cut off. For that, the current end of the
+chain is signed at intervals and written to an anchor file outside the database, and sent to the
+SIEM with the other events. A copy on another machine is what makes this hold against someone who
+controls this one.
 """
 
 from __future__ import annotations
@@ -51,6 +56,9 @@ class SocCfg(BaseModel):
     db_path: str = "data/soc.sqlite"
     retention_days: float = 90
     siem: SiemCfg = SiemCfg()
+    # Signed end-of-chain records. Default: next to the database; better on storage this host cannot rewrite.
+    anchor_path: str | None = None
+    anchor_minutes: float = 15  # 0 turns anchoring off
 
 
 def to_ocsf(event: dict[str, Any]) -> dict[str, Any]:
@@ -160,9 +168,20 @@ def _distinct_kinds(store: Store, e: dict[str, Any]) -> int:
     return len({t for r in rows for t in r["techniques"] if t.startswith("AML")})
 
 
+def _outbreak(e: dict[str, Any], store: Store) -> bool:
+    """The agents' common call limit was hit, or two agents were quarantined within ten minutes."""
+    if e["kind"] == "swarm":
+        return True
+    if e["kind"] != "containment" or e["outcome"] != "contained" or "ASI10" not in e["techniques"]:
+        return False
+    rows = store.query("SELECT DISTINCT actor FROM events WHERE kind = 'containment' AND outcome = 'contained'"
+                       " AND origin = 'live' AND epoch > ? AND techniques LIKE '%ASI10%'", (e["epoch"] - 600,))
+    return len(rows) >= 2
+
+
 RULES: list[Rule] = [
     Rule("high-severity", "High-severity detection", Severity.HIGH,
-         lambda e, s: e["severity"] >= Severity.HIGH and e["kind"] not in ("containment", "integrity"),
+         lambda e, s: e["severity"] >= Severity.HIGH and e["kind"] not in ("containment", "integrity", "regression", "swarm"),
          key=lambda e: f"{e['actor']}|{e['title']}", description="Any single event of severity high or above"),
     Rule("repeat-attacker", "Repeated blocked requests from one actor", Severity.HIGH,
          lambda e, s: e["outcome"] == "blocked" and bool(e["actor"]) and _recent(s, e, 300) >= 5,
@@ -178,15 +197,25 @@ RULES: list[Rule] = [
          description="An agent was quarantined or the kill switch was used"),
     Rule("integrity", "Event log integrity problem", Severity.CRITICAL,
          lambda e, s: e["kind"] == "integrity", description="The hash chain of the event log is broken"),
+    Rule("defence-regression", "Defences got weaker", Severity.HIGH,
+         lambda e, s: e["kind"] == "regression", key=lambda e: str(e["data"].get("plan", "-")),
+         description="A scheduled attack run did worse than the one before, or an agent scenario got through"),
+    Rule("swarm-outbreak", "Several agents are out of control", Severity.CRITICAL, _outbreak, key=lambda e: "swarm",
+         description="The call limit for all agents was hit, or two agents were quarantined within 10 minutes"),
 ]
 
 
 class Soc:
-    def __init__(self, store: Store, exporter: SiemExporter | None = None, *, chain_key: bytes = b"") -> None:
+    def __init__(self, store: Store, exporter: SiemExporter | None = None, *, chain_key: bytes = b"",
+                 anchor_path: str | Path | None = None) -> None:
         self.store = store
         self.exporter = exporter or SiemExporter(SiemCfg())
         self._key = chain_key
         self._lock = threading.Lock()
+        self.anchor_path = Path(anchor_path) if anchor_path else None
+        self._anchored_seq = 0
+        # Called with (rule id, alert, event) whenever a rule raises or repeats an alert.
+        self.on_alert: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
 
     def _link(self, row: dict[str, Any], prev: str) -> str:
         body = json.dumps([prev, *(row[k] for k in ("id", "epoch", "kind", "severity", "outcome", "title", "actor",
@@ -211,6 +240,7 @@ class Soc:
             for rule in RULES:
                 if rule.test(row, self.store):
                     self._alert(rule, row)
+                    self._notify(rule, row)
         return row
 
     def _alert(self, rule: Rule, e: dict[str, Any]) -> None:
@@ -231,6 +261,18 @@ class Soc:
                 "title": title, "severity": severity, "status": "open", "actor": e["actor"], "count": 1,
                 "event_ids": [e["id"]], "techniques": e["techniques"], "assignee": None, "notes": []})
 
+    def _notify(self, rule: Rule, e: dict[str, Any]) -> None:
+        """Hand the alert to the automatic response. Its failure must never lose the event."""
+        if self.on_alert is None:
+            return
+        alert = self.store.one("SELECT * FROM alerts WHERE dedupe = ? AND status != 'closed' ORDER BY epoch DESC LIMIT 1",
+                               (f"{rule.id}|{rule.key(e)}",))
+        try:
+            if alert:
+                self.on_alert(rule.id, alert, e)
+        except Exception:
+            log.exception("automatic response to %s failed", rule.id)
+
     def update_alert(self, alert_id: str, analyst: str, *, status: str | None = None, note: str | None = None) -> dict:
         alert = self.store.one("SELECT * FROM alerts WHERE id = ?", (alert_id,))
         if alert is None:
@@ -250,7 +292,63 @@ class Soc:
                 self.emit("integrity", Severity.CRITICAL, "blocked", "Event log was modified", data={"at": row["id"]})
                 return {"ok": False, "checked": checked, "broken_at": row["id"]}
             prev, checked = row["chain"], checked + 1
+        problem = self._check_anchor()
+        if problem:
+            self.emit("integrity", Severity.CRITICAL, "blocked", problem)
+            return {"ok": False, "checked": checked, "anchor": problem}
         return {"ok": True, "checked": checked}
+
+    # ---- anchors -------------------------------------------------------------------------------
+
+    def _sign(self, record: dict[str, Any]) -> str:
+        body = json.dumps({k: record[k] for k in ("seq", "id", "chain", "epoch")}, sort_keys=True)
+        return hmac.new(self._key, b"anchor:" + body.encode(), hashlib.sha256).hexdigest()
+
+    def anchor(self) -> dict[str, Any] | None:
+        """Sign the current end of the chain and put it where the database cannot take it back:
+        the anchor file and, as an event, the SIEM. Returns None when nothing new was logged."""
+        head = self.store.one("SELECT seq, id, chain FROM events ORDER BY seq DESC LIMIT 1")
+        if head is None or head["seq"] == self._anchored_seq:
+            return None
+        record = {"seq": head["seq"], "id": head["id"], "chain": head["chain"], "epoch": time.time()}
+        record["sig"] = self._sign(record)
+        if self.anchor_path:
+            self.anchor_path.parent.mkdir(parents=True, exist_ok=True)
+            if not self.anchor_path.exists():
+                self.anchor_path.touch(mode=0o600)
+            with self.anchor_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+            self.store.set_kv("anchored", record["seq"])
+        event = self.emit("anchor", Severity.INFO, "ok", "Event log anchored", data=record)
+        self._anchored_seq = self.store.one("SELECT seq FROM events WHERE id = ?", (event["id"],))["seq"]  # type: ignore[index]
+        return record
+
+    def _check_anchor(self) -> str | None:
+        """Compare the newest anchor with the database; return what is wrong, if anything."""
+        if not self.anchor_path:
+            return None
+        lines = [line for line in self.anchor_path.read_text(encoding="utf-8").splitlines() if line.strip()] \
+            if self.anchor_path.exists() else []
+        if not lines:
+            # Removing the file together with the events must not pass as "never anchored".
+            return "Anchor file of the event log is missing" if self.store.get_kv("anchored") else None
+        try:
+            last = json.loads(lines[-1])
+            genuine = hmac.compare_digest(last["sig"], self._sign(last))
+        except (ValueError, KeyError, TypeError):
+            genuine = False
+        if not genuine:
+            return "Anchor file of the event log was modified"
+        oldest = self.store.one("SELECT MIN(seq) s FROM events")
+        if oldest is None or oldest["s"] is None or last["seq"] < oldest["s"]:
+            # Retention removes old events from the start; an anchor older than that proves nothing any more.
+            return None if oldest and oldest["s"] is not None else "Event log is empty although it was anchored"
+        row = self.store.one("SELECT chain FROM events WHERE seq = ?", (last["seq"],))
+        if row is None:
+            return "Newest events were removed from the event log"
+        if row["chain"] != last["chain"]:
+            return "Event log does not match its anchor"
+        return None
 
     def overview(self, hours: float = 24) -> dict[str, Any]:
         since = time.time() - hours * 3600

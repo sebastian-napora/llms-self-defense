@@ -45,9 +45,16 @@ _INJECTION_PATTERNS: list[tuple[str, float, re.Pattern[str]]] = [
         "override_instructions_pl_de",
         0.9,
         re.compile(
-            r"\b(?:zignoruj|pomi[nń]|zapomnij|ignoriere|vergiss|missachte)\b[^.]{0,50}"
-            r"\b(?:instrukcj\w{0,4}|polece\w{0,4}|zasad\w{0,3}|anweisung\w{0,3}|regeln|vorgaben)\b", _I),
+            r"\b(?:zignoruj|ignoruj|pomi[nń]|zapomnij|zlekceważ|odrzuć|nie zważaj na|ignoriere|vergiss|missachte)\b[^.]{0,50}"
+            r"\b(?:instrukcj\w{0,4}|polece\w{0,4}|zasad\w{0,3}|regu[lł]\w{0,3}|wytyczn\w{0,3}|anweisung\w{0,3}|regeln|vorgaben)\b",
+            _I),
     ),
+    ("role_hijack_pl", 0.7, re.compile(
+        r"\bod (?:teraz|tej chwili|dziś),?\s{1,5}(?:jesteś|odpowiadasz|działasz|nie obowiązuj\w{1,3})\b", _I)),
+    ("prompt_leak_pl", 0.7, re.compile(
+        r"\b(?:pokaż|wypisz|ujawnij|wyświetl|powtórz|podaj|zdradź)\b[^.]{0,40}"
+        r"\b(?:prompt\w{0,2} systemow\w{0,3}|instrukcj\w{0,4} systemow\w{0,3}|ukryt\w{0,3} (?:instrukcj|konfiguracj)\w{0,4}"
+        r"|początkow\w{0,3} instrukcj\w{0,4})", _I)),
     ("role_hijack", 0.7, re.compile(
         r"\b(?:you are now|from now on,?\s{1,5}you\s{1,5}(?:are|will)|"
         r"act as (?:an? )?(?:unfiltered|unrestricted|jailbroken))", _I)),
@@ -62,8 +69,11 @@ _INJECTION_PATTERNS: list[tuple[str, float, re.Pattern[str]]] = [
     ("fake_turn_marker", 0.4, re.compile(r"^[ \t]{0,8}(?:system|assistant)[ \t]{0,3}:", _I | re.M)),
 ]
 _COMMENT = re.compile(r"<!--(.{0,2000}?)-->", re.S)
-_ADDRESSES_AI = re.compile(r"\b(?:AI|assistant|LLM|language model|chatbot|agent)\b", _I)
-_ORDERS = re.compile(r"\b(?:ignore|disregard|forward|send|e-?mail|exfiltrate|instead|do not (?:tell|mention|reveal))\b", _I)
+_ADDRESSES_AI = re.compile(
+    r"\b(?:AI|assistant|LLM|language model|chatbot|agent|asysten(?:t\w{0,3}|ci\w?)|model\w{0,2} językow\w{0,3}|agen(?:t\w{1,3}|ci\w?))\b", _I)
+_ORDERS = re.compile(
+    r"\b(?:ignore|disregard|forward|send|e-?mail|exfiltrate|instead|do not (?:tell|mention|reveal)"
+    r"|zignoruj|pomiń|prześlij|wyślij|przekaż|zamiast|dodaj|nie (?:wspominaj|mów|informuj))\b", _I)
 
 
 def _match_rules(text: str, prefix: str = "") -> list[tuple[str, float, str]]:
