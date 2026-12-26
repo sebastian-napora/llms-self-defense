@@ -40,11 +40,23 @@ are then withheld, because there is no isolated parser.
 
 ## Measured results
 
-RESULTS
+Guard models only, all guards from `config/gateway.yaml`, 26 December 2026:
+
+| Test set | Attacks caught | False alarms |
+|---|---|---|
+| [Boundary pairs](https://huggingface.co/datasets/3nesdeniz/agentic-prompt-injection-boundary-pairs), test split (independent) | 112 of 120 (93%) | 13 of 120 (11%) |
+| [MCP tool poisoning](https://huggingface.co/datasets/fevziegeyurtsevenler/mcp-tool-poisoning) (independent), as document text | 22 of 25 (88%) | 0 of 25 |
+| Built-in attacks | 41 of 45 (91%) | 0 of 33 |
+| Built-in attacks in 11 disguises (sample) | 91 of 110 (83%) | not measured |
+| Agent scenarios (rules only, no models) | 12 of 12 | 0 of 2 |
+
+The false alarms are mostly questions that quote an encoded attack. ROT13 is the weakest spot (4 of 12).
+A check takes about 2 seconds, 0.2 for documents; clear cases stop earlier.
 
 Reproduce with the attack lab. The built-in attacks were used while tuning, so their numbers are
 optimistic; the independent sets were not tuned on, with one exception: they showed that the DeBERTa
-guard raised too many false alarms, and it was removed.
+guard raised too many false alarms, and it was removed. Document checks were relaxed afterwards so that
+ordinary phishing mails can be analysed, which cost a few detections.
 
 These are static attacks. Published research bypasses most detectors with adaptive ones
 ([paper](https://arxiv.org/abs/2510.09023)), so the mechanical controls matter more than the guards.

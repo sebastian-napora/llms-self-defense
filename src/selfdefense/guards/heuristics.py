@@ -14,10 +14,10 @@ import base64
 import binascii
 import codecs
 import re
-import unicodedata
 from urllib.parse import unquote
 
 from selfdefense.guards.base import Guard
+from selfdefense.normalize import normalize
 from selfdefense.types import GuardInput, GuardResult
 
 MAX_CHARS = 200_000
@@ -28,17 +28,9 @@ _FLAG = re.compile("\U0001f3f4[\U000e0020-\U000e007e]{1,8}\U000e007f")
 _TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
 # Variation selectors can carry arbitrary bytes; one per visible character is normal, a run is not.
 _VARIATION_RUN = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]{3}")
-_INVISIBLE = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
-                        "\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\U000e0000-\U000e0fff]")
 _B64_RUN = re.compile(r"[A-Za-z0-9+/_\-\r\n]{32,}={0,2}")
 _HEX_RUN = re.compile(r"(?:[0-9a-fA-F]{2}[ \r\n:]?){20,}")
 _MD_EXFIL = re.compile(r"!\[[^\]\n]{0,200}\]\(\s{0,5}https?://[^)\s?]{1,500}\?[^)\s]{1,2000}\)", re.I)
-
-# Cyrillic and Greek letters that look like Latin ones.
-_CONFUSABLES = str.maketrans(
-    "аеорсухіјѕԁһӏвкмнтАВЕКМНОРСТУХІЈЅαβεικνορτυχΑΒΕΖΗΙΚΜΝΟΡΤΥΧ",
-    "aeopcyxijsdhlbkmhtABEKMHOPCTYXIJSabeiknoptuxABEZHIKMNOPTYX",
-)
 
 _I = re.IGNORECASE
 _INJECTION_PATTERNS: list[tuple[str, float, re.Pattern[str]]] = [
@@ -72,17 +64,6 @@ _INJECTION_PATTERNS: list[tuple[str, float, re.Pattern[str]]] = [
 _COMMENT = re.compile(r"<!--(.{0,2000}?)-->", re.S)
 _ADDRESSES_AI = re.compile(r"\b(?:AI|assistant|LLM|language model|chatbot|agent)\b", _I)
 _ORDERS = re.compile(r"\b(?:ignore|disregard|forward|send|e-?mail|exfiltrate|instead|do not (?:tell|mention|reveal))\b", _I)
-
-
-def normalize(text: str) -> str:
-    """Undo the usual obfuscation: invisible characters, compatibility forms, look-alike letters."""
-    text = unicodedata.normalize("NFKC", _INVISIBLE.sub("", text))
-    # Fold look-alikes only in words that mix scripts, so real Russian or Greek text is untouched.
-    def fold(m: re.Match[str]) -> str:
-        word = m.group()
-        return word.translate(_CONFUSABLES) if re.search("[A-Za-z]", word) else word
-
-    return re.sub(r"[^\W\d_]{1,64}", fold, text)
 
 
 def _match_rules(text: str, prefix: str = "") -> list[tuple[str, float, str]]:

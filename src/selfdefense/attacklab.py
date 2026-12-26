@@ -29,8 +29,9 @@ from pydantic import BaseModel, Field
 
 from selfdefense.agents import AgentCfg, AgentError, AgentGuard, AgentToolCfg, SwarmCfg, Verdict
 from selfdefense.gate import Gate
-from selfdefense.guards.heuristics import HeuristicGuard, normalize
+from selfdefense.guards.heuristics import HeuristicGuard
 from selfdefense.hitl import ApprovalQueue
+from selfdefense.normalize import normalize
 from selfdefense.pipeline import ChatRequest, DocumentIn, Pipeline
 from selfdefense.redact import redact
 from selfdefense.soc import Severity, Soc

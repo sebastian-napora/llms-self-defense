@@ -20,6 +20,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field
 
+from selfdefense import __version__
 from selfdefense.agents import AgentGuard, SwarmCfg
 from selfdefense.attacklab import AttackLab
 from selfdefense.audit import AuditLog
@@ -167,6 +168,7 @@ def load_config(path: str | Path) -> Config:
 def fingerprint(cfg: Config) -> str:
     """Identifies the policy a run was measured with. Endpoint addresses do not matter, models do."""
     policy = cfg.model_dump(mode="json", include={"guards", "gates", "quarantine", "output", "tools", "swarm"})
+    policy["version"] = __version__
     policy["models"] = {k: e.model for k, e in cfg.endpoints.items()}
     return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()[:12]
 

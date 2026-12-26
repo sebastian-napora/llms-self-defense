@@ -504,12 +504,25 @@ class AgentGuard:
 
     async def verify_tools(self, tools: list[dict[str, Any]], server: str) -> dict[str, Any]:
         """Compare a tool listing (e.g. MCP tools/list) with the pinned fingerprints."""
-        pins = self.store.get_kv("toolpins", {})
+        slots = asyncio.Semaphore(4)
+
+        async def findings(tool: dict[str, Any]) -> list[str]:
+            text = f"Tool {tool.get('name')!r}: " + "\n".join(_strings(tool))
+            async with slots:
+                gate = await self.content_gate.evaluate(GuardInput(text=text, source=Source.TOOL), exhaustive=True)
+            # Definitions are short and rarely legitimate-looking attacks, so one guard's flag is enough.
+            return sorted({r.guard for r in gate.results if r.flagged} | {h[0] for h in scan_text(text) if h[1] >= 0.6})
+
+        known = self.store.get_kv("toolpins", {})
+        unchanged = [known.get(str(t.get("name", ""))[:200], {}).get("sha256") == tool_fingerprint(t) for t in tools]
+        scanned = await asyncio.gather(*(findings(t) for t, same in zip(tools, unchanged, strict=True) if not same))
+        results = iter(scanned)
+        pins = self.store.get_kv("toolpins", {})  # re-read: scanning took time
         report = []
-        for tool in tools:
+        for tool, same in zip(tools, unchanged, strict=True):
             name = str(tool.get("name", ""))[:200]
             digest, pin = tool_fingerprint(tool), pins.get(name)
-            hits = [h[0] for h in scan_text(json.dumps(tool, ensure_ascii=False)) if h[1] >= 0.6]
+            hits = [] if same else next(results)
             if pin and pin["server"] != server:
                 status = "shadowed"  # another server offers a tool with a pinned name
             elif hits:
@@ -517,7 +530,8 @@ class AgentGuard:
             elif pin is None:
                 status = "new"
             else:
-                status = "ok" if pin["sha256"] == digest and pin["status"] == "approved" else "changed"
+                status = "changed" if pin["sha256"] != digest or pin["status"] == "changed" else \
+                    "ok" if pin["status"] == "approved" else "pending"
             if status == "new":
                 pins[name] = {"sha256": digest, "server": server, "status": "pending"}
             elif status in ("changed", "poisoned") and pin and pin["status"] != "pending":

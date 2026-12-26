@@ -10,7 +10,7 @@ gateway decides mechanically wherever it can, so a hijacked agent cannot talk it
 | After every tool result, and before writing memory | `POST …/{session}/content` `{text, origin, kind}` | the text wrapped as data, or withheld |
 | Message to another agent | `POST …/{session}/message` `{to, text}` | the text wrapped as data, or `deny` |
 | Final answer | `POST …/{session}/output` `{text}` | `allow` or `deny` |
-| Tool list from an MCP server | `POST /v1/agents/tools/verify` `{server, tools}` | status per tool: `ok`, `new`, `changed`, `poisoned`, `shadowed` |
+| Tool list from an MCP server | `POST /v1/agents/tools/verify` `{server, tools}` | status per tool: `ok`, `new`, `pending`, `changed`, `poisoned`, `shadowed` |
 
 Every call carries the agent's own token in `X-Agent-Token`. Create it in the dashboard under
 **Agents**. Treat any error, including HTTP 423 (quarantined or kill switch) and timeouts, as **deny**.

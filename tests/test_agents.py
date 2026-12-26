@@ -83,3 +83,12 @@ async def test_tool_shadowing_is_refused():
     g.approve_tool("add", "alice")
     r = await g.verify_tools([tool], "other-server")
     assert r["tools"][0]["status"] == "shadowed" and not r["ok"]
+
+
+async def test_tool_stays_pending_until_approved():
+    g = make()
+    tool = {"name": "add", "description": "Adds"}
+    states = [(await g.verify_tools([tool], "calc"))["tools"][0]["status"] for _ in range(2)]
+    assert states == ["new", "pending"]
+    g.approve_tool("add", "alice")
+    assert (await g.verify_tools([tool], "calc"))["ok"]

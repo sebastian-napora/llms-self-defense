@@ -109,6 +109,7 @@ class Gate:
             return GateDecision(decision=Decision.BLOCK, reason="no guard can inspect the attached images",
                                 results=skipped)
 
+        # Guards get the text as sent: in tests, removing the obfuscation first did not raise detection.
         tasks = {asyncio.create_task(self._run(g, item), name=g.name): g for g in active}
         done: list[GuardResult] = []
         decision, reason, weighted = None, "", None
